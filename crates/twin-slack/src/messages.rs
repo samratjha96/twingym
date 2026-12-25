@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use twingym_core::World;
 
-pub(crate) fn post(world: &World, params: &Params) -> Result<Value> {
+pub(crate) fn post(world: &World, params: &Params, caller: &str) -> Result<Value> {
     let channel = find_channel(world, params.required("channel")?)?;
     let channel_id = channel["id"].as_str().unwrap();
     if channel["is_archived"] == true {
@@ -34,7 +34,7 @@ pub(crate) fn post(world: &World, params: &Params) -> Result<Value> {
     let mut record = new_message(
         &id,
         channel_id,
-        BOT_USER,
+        caller,
         text.unwrap_or_default(),
         &ts,
         thread_ts,
@@ -50,13 +50,13 @@ pub(crate) fn post(world: &World, params: &Params) -> Result<Value> {
     Ok(message_response(&record, wire_message(&record)))
 }
 
-pub(crate) fn update(world: &World, params: &Params) -> Result<Value> {
+pub(crate) fn update(world: &World, params: &Params, caller: &str) -> Result<Value> {
     let channel = find_channel(world, params.required("channel")?)?;
     let channel_id = channel["id"].as_str().unwrap();
     let mut messages = channel_messages(world, channel_id)?;
     let index = locate(&messages, params.required("ts")?)?;
     let record = &mut messages[index];
-    if record["user"] != BOT_USER {
+    if record["user"] != caller {
         return Err(ApiError::Slack("cant_update_message"));
     }
     let text = params.optional_string("text")?;
@@ -75,14 +75,18 @@ pub(crate) fn update(world: &World, params: &Params) -> Result<Value> {
         .as_str()
         .and_then(micros)
         .unwrap_or_else(|| message_time(record));
-    record["edited"] = json!({"user": BOT_USER, "ts": next_timestamp(world.now(), Some(previous))});
+    record["edited"] = json!({"user": caller, "ts": next_timestamp(world.now(), Some(previous))});
     world.put(MESSAGES, record["id"].as_str().unwrap(), record)?;
     let record = &messages[index];
     let reactions = channel_reactions(world, channel_id)?;
-    Ok(message_response(
-        record,
-        render(record, &messages, &reactions),
-    ))
+    let rendered = render(record, &messages, &reactions);
+    Ok(json!({
+        "ok": true,
+        "channel": record["channel"],
+        "ts": record["ts"],
+        "text": record["text"],
+        "message": rendered,
+    }))
 }
 
 pub(crate) fn history(world: &World, params: &Params, thread: bool) -> Result<Value> {

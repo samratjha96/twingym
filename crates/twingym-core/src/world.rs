@@ -707,6 +707,10 @@ impl World {
             return Ok(());
         }
         let now = self.now();
+        let sign_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now);
         let body_str = serde_json::to_string(payload)?;
         struct PendingWebhook {
             seq: i64,
@@ -717,10 +721,12 @@ impl World {
         {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for sub in matching {
+                let delivery_id = format!("whdel_{}_{}", now, pending.len() + 1);
                 let headers = build_webhook_headers(
                     service,
                     event_type,
-                    now,
+                    sign_ts,
+                    &delivery_id,
                     &body_str,
                     sub.secret.as_deref(),
                 );
@@ -784,6 +790,7 @@ fn build_webhook_headers(
     service: &str,
     event_type: &str,
     timestamp: i64,
+    delivery_id: &str,
     body: &str,
     secret: Option<&str>,
 ) -> Vec<(String, String)> {
@@ -798,8 +805,10 @@ fn build_webhook_headers(
     ];
     if service == "github" {
         headers.push(("x-github-event".to_string(), event_type.to_string()));
+        headers.push(("x-github-delivery".to_string(), delivery_id.to_string()));
     } else if service == "linear" {
         headers.push(("linear-event".to_string(), event_type.to_string()));
+        headers.push(("linear-delivery".to_string(), delivery_id.to_string()));
     }
     if let Some(secret) = secret {
         let sign = |msg: &str| -> String {

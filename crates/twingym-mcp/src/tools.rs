@@ -16,103 +16,134 @@ type ToolResult = Result<Value, Value>;
 
 pub fn definitions() -> Value {
     let service = json!({"type": "string", "description": "Service name from list_services, e.g. \"stripe\"."});
+    let ro = json!({"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let write = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false});
+    let write_idem = json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let destructive = json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false});
     json!([
         tool(
             "list_services",
-            "List simulated services with their resources, fixtures and invariants.",
+            "List Services",
+            "List simulated services with their resources, fixtures, chaos_operations and invariants.",
             json!({}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "get_state",
+            "Get Service State",
             "Current resource rows, clock, chaos, snapshots and invariant results for one service.",
             json!({"service": service}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "get_request_log",
+            "Get Request Log",
             "Requests the twins have served, oldest first. Pass the last seen seq as `after` to page.",
             json!({"service": service, "after": {"type": "integer", "description": "Only entries with seq greater than this."}}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "reset_world",
-            "Wipe all state, chaos and snapshots. Optionally seed a fixture for a service and set the clock.",
+            "Reset World",
+            "Wipe all state, chaos, snapshots and webhooks. Optionally seed a fixture for a service and set the clock.",
             json!({
                 "service": service,
                 "fixture": {"type": "string", "description": "Fixture name from list_services."},
                 "initial_time": {"type": "integer", "description": "Unix seconds for the reset clock."},
             }),
-            &[]
+            &[],
+            &destructive
         ),
         tool(
             "seed_fixture",
+            "Seed Fixture",
             "Seed a service fixture into the current world without wiping other services.",
             json!({
                 "service": service,
                 "fixture": {"type": "string", "description": "Fixture name from list_services."},
             }),
-            &["service", "fixture"]
+            &["service", "fixture"],
+            &write
         ),
         tool(
             "snapshot",
+            "Create Snapshot",
             "Save the whole world in memory. Returns a snapshot_id for restore and state_diff.",
             json!({}),
-            &[]
+            &[],
+            &write
         ),
         tool(
             "restore",
+            "Restore Snapshot",
             "Rewind the whole world (data, clock, chaos) to a snapshot.",
             json!({"snapshot_id": {"type": "string"}}),
-            &["snapshot_id"]
+            &["snapshot_id"],
+            &destructive
         ),
         tool(
             "advance_clock",
-            "Move the simulated clock forward. 3600 is one hour, 86400 one day.",
+            "Advance Virtual Clock",
+            "Move the simulated clock forward. 3600 is one hour, 86400 one day. Drives Stripe trials and subscription renewals.",
             json!({"seconds": {"type": "integer"}}),
-            &["seconds"]
+            &["seconds"],
+            &write
         ),
         tool(
             "set_chaos",
+            "Configure Chaos",
             "Replace a service's fault injection config. Omitted fields reset to off; pass only `service` to clear chaos.",
             json!({
                 "service": service,
                 "seed": {"type": "integer", "minimum": 0, "description": "RNG seed for reproducible faults."},
                 "rate_limit_prob": {"type": "number", "minimum": 0, "maximum": 1, "description": "Probability of a 429 per request."},
                 "latency_ms": {"type": "integer", "minimum": 0, "description": "Added latency per request."},
-                "fail_after_commit": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}, "description": "Operation name to probability of failing after the write commits."},
-                "fail_after_commit_once": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}, "description": "Operation name to number of next calls that fail after commit."},
+                "fail_after_commit": {"type": "object", "additionalProperties": {"type": "number", "minimum": 0, "maximum": 1}, "description": "Operation name from list_services.chaos_operations to probability of failing after the write commits."},
+                "fail_after_commit_once": {"type": "object", "additionalProperties": {"type": "integer", "minimum": 0}, "description": "Operation name from list_services.chaos_operations to number of next calls that fail after commit."},
                 "webhook_delay_secs": {"type": "integer", "minimum": 0},
                 "duplicate_webhooks": {"type": "boolean"},
             }),
-            &[]
+            &[],
+            &write_idem
         ),
         tool(
             "check_invariants",
+            "Check Invariants",
             "Run each service's invariants. Failing ones list their offending rows.",
             json!({"service": service}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "export_pod",
+            "Export World Pod",
             "Save the whole world to a portable .pod JSON file.",
             json!({"path": {"type": "string", "description": "New file to create, relative to the MCP server's working directory. Existing paths are refused."}}),
-            &["path"]
+            &["path"],
+            &write
         ),
         tool(
             "import_pod",
+            "Import World Pod",
             "Load a .pod file written by export_pod, replacing the whole world.",
             json!({"path": {"type": "string"}}),
-            &["path"]
+            &["path"],
+            &destructive
         ),
         tool(
             "state_diff",
+            "Diff World State",
             "Rows added, removed and changed since a baseline: the given snapshot_id (taken via this server's snapshot tool) or else the previous state_diff call. The first call only sets the baseline.",
             json!({"snapshot_id": {"type": "string"}, "service": service}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "register_webhook",
+            "Register Webhook",
             "Subscribe a local loopback URL (127.0.0.1 or ::1) to domain webhook events emitted by a twin.",
             json!({
                 "service": service,
@@ -120,26 +151,39 @@ pub fn definitions() -> Value {
                 "events": {"type": "array", "items": {"type": "string"}, "description": "Optional event type filter; omit or pass [] for all events."},
                 "secret": {"type": "string", "description": "Optional HMAC signing secret."},
             }),
-            &["service", "url"]
+            &["service", "url"],
+            &write
         ),
         tool(
             "list_webhooks",
-            "List registered webhook subscriptions, optionally filtered by service.",
+            "List Webhooks",
+            "List registered webhook subscriptions (secrets redacted), optionally filtered by service.",
             json!({"service": service}),
-            &[]
+            &[],
+            &ro
         ),
         tool(
             "webhook_deliveries",
+            "List Webhook Deliveries",
             "Inspect webhook deliveries recorded in the outbox, optionally filtered by service.",
             json!({"service": service}),
-            &[]
+            &[],
+            &ro
         ),
     ])
 }
 
-fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+fn tool(
+    name: &str,
+    title: &str,
+    description: &str,
+    properties: Value,
+    required: &[&str],
+    annotations: &Value,
+) -> Value {
     json!({
         "name": name,
+        "title": title,
         "description": description,
         "inputSchema": {
             "type": "object",
@@ -147,6 +191,7 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
             "required": required,
             "additionalProperties": false,
         },
+        "annotations": annotations,
     })
 }
 

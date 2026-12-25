@@ -88,12 +88,11 @@ async fn main() -> Result<()> {
                 world.seed_service(twin.as_ref(), fixture)?;
                 tracing::info!("Seeded {svc}:{fixture}");
             }
-            let app = build_app_with_console(
-                world,
-                twins,
-                admin_token,
-                Some(twingym_mcp::console_router()),
-            );
+            let ui_and_mcp = twingym_mcp::console_router().merge(twingym_mcp::mcp_http_router(
+                format!("http://127.0.0.1:{port}"),
+                admin_token.clone(),
+            ));
+            let app = build_app_with_console(world, twins, admin_token, Some(ui_and_mcp));
             let addr = format!("{bind}:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             tracing::info!("TwinGym listening on http://{addr}");

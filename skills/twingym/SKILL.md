@@ -36,17 +36,25 @@ The Web Console is at `http://127.0.0.1:5110/`.
 ./target/release/twingym exec --twin-url http://127.0.0.1:5120 -- python app.py
 ```
 
-The `--` is required. Non-simulated external hosts fail with `502` so traffic
-never leaks to real vendors. If your HTTP client ignores proxy environment
-variables, point the SDK's base URL at the twin's `mount` from `list_services`
+The `--` is required. Non-simulated external hosts fail with `502` for any
+client that honors proxy environment variables (`curl`, Python 3.13+
+`urllib`/`requests`/`httpx`, Go `net/http`, Node `fetch`/`https`). Clients that
+bypass proxy env vars (for example `stripe-node`'s default `https.Agent`) must
+either use a proxy-aware client (`Stripe.createFetchHttpClient()`) or point
+their base URL at the twin's `mount` from `list_services`
 (`http://127.0.0.1:5110/` for Stripe, `http://127.0.0.1:5110/github`,
-`http://127.0.0.1:5110/linear`, `http://127.0.0.1:5110/slack`).
+`http://127.0.0.1:5110/linear`, `http://127.0.0.1:5110/slack`). For
+`stripe-python`, pass `ca_bundle_path=os.environ["SSL_CERT_FILE"]` because its
+bundled CA ignores `SSL_CERT_FILE`.
 
-## 3. Register the MCP tools
+## 3. Register the MCP tools (MCP `2026-07-28`)
 
-`twingym mcp` is a stdio MCP server. It needs `twingym serve` already running.
-Add `--twin-url` when not on the default port and `--admin-token` (or
-`TWINGYM_ADMIN_TOKEN`) when the server requires one.
+TwinGym implements stateless **MCP `2026-07-28`** (`server/discover`, per-request
+`_meta["io.modelcontextprotocol/protocolVersion"]`, tool `title`/`annotations`,
+and `structuredContent`) over both stdio (`twingym mcp`) and Streamable HTTP
+(`POST http://127.0.0.1:5110/_twin/mcp`). Add `--twin-url` when not on the
+default port and `--admin-token` (or `TWINGYM_ADMIN_TOKEN`) when the server
+requires one.
 
 Claude Code:
 
@@ -113,9 +121,13 @@ subscribe it via `register_webhook`:
 - GitHub: `{"service": "github", "url": "http://127.0.0.1:9000/github", "events": ["issues", "pull_request"], "secret": "gh_sec"}`
 - Stripe: `{"service": "stripe", "url": "http://127.0.0.1:9000/stripe", "events": ["invoice.paid", "charge.refunded"], "secret": "whsec_local"}`
 
-Trigger a Linear `issueCreate` or Slack `<@U_TWINGYM_BOT>` message, and TwinGym
-signs and POSTs the event to your local bot immediately. Inspect
-`webhook_deliveries` to verify every delivery and header.
+Trigger a Linear `issueCreate` or Slack `<@U_TWINGYM_BOT>` message (use a
+human user token like `Authorization: Bearer xoxp-U_ALICE` so the message is
+authored by a human without `bot_id`), and TwinGym signs (with wall-clock
+timestamps compatible with official Stripe, GitHub, Linear, and Slack verifiers)
+and POSTs the event to your local bot immediately. Inspect `webhook_deliveries`
+to verify every delivery and header; `list_webhooks` redacts secrets and reports
+`has_secret`.
 
 **Retry and idempotency under faults.**
 Read `chaos_operations` from `list_services` (e.g. `"POST /v1/refunds"` for

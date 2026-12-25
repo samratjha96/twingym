@@ -122,23 +122,55 @@ fn tmp_path(name: &str) -> String {
 async fn lifecycle_and_protocol_errors() {
     let (_server, mut mcp) = setup().await;
 
-    let init = mcp
-        .request("initialize", json!({"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}))
+    let discover = mcp
+        .request(
+            "server/discover",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+        )
         .await;
-    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
-    assert_eq!(init["result"]["serverInfo"]["name"], "twingym");
-    assert!(init["result"]["capabilities"]["tools"].is_object());
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(
+        discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "twingym"
+    );
+    assert!(discover["result"]["capabilities"]["tools"].is_object());
 
-    let unknown_version = mcp
-        .request("initialize", json!({"protocolVersion": "1999-01-01"}))
+    let bad_version = mcp
+        .request(
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2025-03-26"}}),
+        )
         .await;
-    assert_eq!(unknown_version["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(bad_version["error"]["code"], -32022);
+    assert_eq!(
+        bad_version["error"]["data"]["supported"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(bad_version["error"]["data"]["requested"], "2025-03-26");
 
-    // A notification gets no reply: the next line read must answer the ping.
-    mcp.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    let legacy_init = mcp
+        .request("initialize", json!({"protocolVersion": "2025-06-18"}))
         .await;
-    let ping = mcp.request("ping", json!({})).await;
-    assert_eq!(ping["result"], json!({}));
+    assert_eq!(legacy_init["error"]["code"], -32601);
+    assert!(
+        legacy_init["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("2026-07-28")
+    );
+
+    // A notification gets no reply: the next line read must answer server/discover.
+    mcp.send_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled"}"#)
+        .await;
+    let after_note = mcp.request("server/discover", json!({})).await;
+    assert_eq!(
+        after_note["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
 
     let missing = mcp.request("resources/list", json!({})).await;
     assert_eq!(missing["error"]["code"], -32601);
@@ -160,7 +192,13 @@ async fn lifecycle_and_protocol_errors() {
 #[tokio::test]
 async fn tools_list_exposes_every_tool_with_schema() {
     let (_server, mut mcp) = setup().await;
-    let reply = mcp.request("tools/list", json!({})).await;
+    let reply = mcp
+        .request(
+            "tools/list",
+            json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+        )
+        .await;
+    assert_eq!(reply["result"]["resultType"], "complete");
     let tools = reply["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
@@ -186,10 +224,23 @@ async fn tools_list_exposes_every_tool_with_schema() {
     );
     for t in tools {
         assert_eq!(t["inputSchema"]["type"], "object", "{t}");
+        assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{t}");
         assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert!(t["annotations"].is_object(), "{t}");
     }
     let restore = tools.iter().find(|t| t["name"] == "restore").unwrap();
     assert_eq!(restore["inputSchema"]["required"], json!(["snapshot_id"]));
+    assert_eq!(restore["annotations"]["destructiveHint"], true);
+
+    let call = mcp
+        .request(
+            "tools/call",
+            json!({"name": "list_services", "arguments": {}}),
+        )
+        .await;
+    assert_eq!(call["result"]["resultType"], "complete");
+    assert_eq!(call["result"]["isError"], false);
+    assert!(call["result"]["structuredContent"]["services"].is_array());
 }
 
 #[tokio::test]
@@ -578,10 +629,18 @@ async fn malformed_envelopes_are_rejected_before_dispatch() {
     );
 
     // The valid counterparts still work, and a valid notification stays silent.
-    mcp.send_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#)
+    mcp.send_line(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{}}"#)
         .await;
-    let reply = raw(&mut mcp, r#"{"jsonrpc":"2.0","id":"p","method":"ping"}"#).await;
-    assert_eq!(reply["result"], json!({}), "{reply}");
+    let reply = raw(
+        &mut mcp,
+        r#"{"jsonrpc":"2.0","id":"p","method":"server/discover"}"#,
+    )
+    .await;
+    assert_eq!(
+        reply["result"]["supportedVersions"],
+        json!(["2026-07-28"]),
+        "{reply}"
+    );
     mcp.ok("advance_clock", json!({"seconds": 10})).await;
     assert_eq!(
         clock(mcp.ok("get_state", json!({"service": "stripe"})).await),
@@ -713,10 +772,13 @@ async fn pod_files_are_never_clobbered_or_blocking() {
             .await
             .unwrap_or_else(|_| panic!("{tool} {path} blocked"));
         assert!(is_error, "{tool} {path} accepted: {body}");
-        let ping = tokio::time::timeout(in_time, mcp.request("ping", json!({})))
+        let discover = tokio::time::timeout(in_time, mcp.request("server/discover", json!({})))
             .await
-            .expect("ping blocked");
-        assert_eq!(ping["result"], json!({}));
+            .expect("server/discover blocked");
+        assert_eq!(
+            discover["result"]["supportedVersions"],
+            json!(["2026-07-28"])
+        );
     }
     assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "valuable");
 
@@ -725,6 +787,91 @@ async fn pod_files_are_never_clobbered_or_blocking() {
     mcp.ok("export_pod", json!({"path": fresh})).await;
     mcp.ok("import_pod", json!({"path": fresh})).await;
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[tokio::test]
+async fn streamable_http_mcp_2026_07_28_endpoint() {
+    let twins: Vec<Arc<dyn twingym_core::Twin>> = vec![Arc::new(StripeTwin)];
+    let world = Arc::new(World::new(&twins).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let mcp_router = twingym_mcp::mcp_http_router(base_url.clone(), Some("s3cr3t".into()));
+    let app =
+        twingym_core::build_app_with_console(world, twins, Some("s3cr3t".into()), Some(mcp_router));
+    let _task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let client = reqwest::Client::new();
+    let url = format!("{base_url}/_twin/mcp");
+
+    let unauth = client
+        .post(&url)
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let cross_site = client
+        .post(&url)
+        .header("X-TwinGym-Admin-Token", "s3cr3t")
+        .header("Origin", "https://evil.example")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_site.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let bad_ver: Value = client
+        .post(&url)
+        .header("X-TwinGym-Admin-Token", "s3cr3t")
+        .header("MCP-Protocol-Version", "2024-11-05")
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_ver["error"]["code"], -32022);
+
+    let discover: Value = client
+        .post(&url)
+        .header("X-TwinGym-Admin-Token", "s3cr3t")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .json(&json!({"jsonrpc": "2.0", "id": 3, "method": "server/discover"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+
+    let call: Value = client
+        .post(&url)
+        .header("X-TwinGym-Admin-Token", "s3cr3t")
+        .header("MCP-Protocol-Version", "2026-07-28")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "list_services", "arguments": {}}
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(call["result"]["isError"], false);
+    assert_eq!(
+        call["result"]["structuredContent"]["services"][0]["name"],
+        "stripe"
+    );
 }
 
 #[tokio::test]

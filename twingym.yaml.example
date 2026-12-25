@@ -22,6 +22,8 @@ twins:
     hosts: [api.github.com]
   linear:
     hosts: [api.linear.app]
+  slack:
+    hosts: [slack.com, api.slack.com]
 
 # How test jobs reach the shared twin. No code or URL changes are needed:
 #   twingym exec --twin-url http://twingym:5110 -- pytest

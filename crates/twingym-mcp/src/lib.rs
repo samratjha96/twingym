@@ -1,5 +1,5 @@
-//! TwinGym agent control plane: a stdio MCP server over the `/_twin/*` API and
-//! the embedded Web Console.
+//! TwinGym agent control plane: a stateless MCP 2026-07-28 server (stdio + Streamable HTTP)
+//! over the `/_twin/*` API and the embedded Web Console.
 //!
 //! Nothing in this crate may write to stdout except JSON-RPC replies; use
 //! `eprintln!` for diagnostics.
@@ -9,15 +9,29 @@ mod diff;
 mod tools;
 
 use anyhow::Result;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::Mutex;
 
 pub use console::console_router;
 pub use tools::Control;
 
-const PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
+pub const PROTOCOL_VERSION: &str = "2026-07-28";
+const PROTOCOL_VERSION_META_KEY: &str = "io.modelcontextprotocol/protocolVersion";
+const SERVER_INFO_META_KEY: &str = "io.modelcontextprotocol/serverInfo";
+const UNSUPPORTED_PROTOCOL_VERSION_CODE: i64 = -32022;
 
-/// Run the MCP server on the process's stdin/stdout until stdin closes.
+const SERVER_INSTRUCTIONS: &str = "Control a local TwinGym world: inspect state and the request log, \
+reset or seed fixtures, snapshot and restore, advance the clock, inject chaos, check invariants, \
+register loopback webhooks, inspect webhook deliveries, and save or load .pod files.";
+
+/// Run the MCP 2026-07-28 server on stdin/stdout until stdin closes.
 pub async fn run_stdio_mcp(base_url: &str, admin_token: Option<String>) -> Result<()> {
     let control = Control::new(base_url, admin_token)?;
     let reader = tokio::io::BufReader::new(tokio::io::stdin());
@@ -46,6 +60,100 @@ where
     Ok(())
 }
 
+#[derive(Clone)]
+struct HttpMcpState {
+    control: Arc<Mutex<Control>>,
+    admin_token: Option<String>,
+}
+
+/// Stateless Streamable HTTP MCP 2026-07-28 endpoint mounted at `POST /_twin/mcp`.
+pub fn mcp_http_router(base_url: String, admin_token: Option<String>) -> Router {
+    let control = Control::new(&base_url, admin_token.clone())
+        .expect("twingym-mcp http control client initialization");
+    let state = HttpMcpState {
+        control: Arc::new(Mutex::new(control)),
+        admin_token: admin_token.filter(|t| !t.is_empty()),
+    };
+    Router::new()
+        .route("/_twin/mcp", post(handle_http_mcp))
+        .with_state(state)
+}
+
+async fn handle_http_mcp(
+    State(state): State<HttpMcpState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if is_cross_site_browser_request(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "cross-site MCP request rejected"})),
+        )
+            .into_response();
+    }
+    if let Some(expected) = &state.admin_token {
+        let provided = headers
+            .get("x-twingym-admin-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "missing or invalid X-TwinGym-Admin-Token"})),
+            )
+                .into_response();
+        }
+    }
+    let header_version = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok());
+    let msg: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(error_reply(
+                    Value::Null,
+                    -32700,
+                    &format!("parse error: {e}"),
+                    None,
+                )),
+            )
+                .into_response();
+        }
+    };
+    let mut control = state.control.lock().await;
+    match handle_message(msg, header_version, &mut control).await {
+        Some(reply) => (StatusCode::OK, Json(reply)).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+fn is_cross_site_browser_request(headers: &HeaderMap) -> bool {
+    if matches!(
+        headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()),
+        Some("cross-site")
+    ) {
+        return true;
+    }
+    let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let origin_authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.split('/').next().unwrap_or(rest));
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok());
+    match (origin_authority, host) {
+        (Some(orig), Some(host)) => !orig.eq_ignore_ascii_case(host),
+        _ => true,
+    }
+}
+
 async fn handle_line(line: &str, control: &mut Control) -> Option<Value> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
@@ -54,11 +162,19 @@ async fn handle_line(line: &str, control: &mut Control) -> Option<Value> {
                 Value::Null,
                 -32700,
                 &format!("parse error: {e}"),
+                None,
             ));
         }
     };
-    // Validate the whole envelope before dispatch so a malformed message never
-    // runs a tool. An unusable id is answered with a null id.
+    handle_message(msg, None, control).await
+}
+
+async fn handle_message(
+    msg: Value,
+    header_version: Option<&str>,
+    control: &mut Control,
+) -> Option<Value> {
+    // Validate the whole envelope before dispatch so a malformed message never runs a tool.
     let Value::Object(msg) = msg else {
         return Some(invalid(Value::Null, "expected a JSON-RPC object"));
     };
@@ -82,31 +198,75 @@ async fn handle_line(line: &str, control: &mut Control) -> Option<Value> {
     // Valid notifications carry no id and never get a reply.
     let id = id?;
 
+    if let Some(requested) = requested_protocol_version(&params, header_version)
+        && requested != PROTOCOL_VERSION
+    {
+        return Some(error_reply(
+            id,
+            UNSUPPORTED_PROTOCOL_VERSION_CODE,
+            "Unsupported protocol version",
+            Some(json!({
+                "supported": [PROTOCOL_VERSION],
+                "requested": requested,
+            })),
+        ));
+    }
+
     let result = match method {
-        "initialize" => Ok(initialize(&params)),
-        "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({"tools": tools::definitions()})),
+        "server/discover" => Ok(discover()),
+        "tools/list" => Ok(json!({
+            "resultType": "complete",
+            "tools": tools::definitions(),
+            "ttlMs": 300_000,
+            "cacheScope": "public",
+            "_meta": server_meta(),
+        })),
         "tools/call" => call_tool(&params, control).await,
+        "initialize" => Err((
+            -32601,
+            format!(
+                "initialize is not supported; this server implements stateless MCP {PROTOCOL_VERSION} \
+                 (supportedVersions: [\"{PROTOCOL_VERSION}\"]). Use server/discover or send requests \
+                 directly with _meta[\"{PROTOCOL_VERSION_META_KEY}\"]."
+            ),
+        )),
         _ => Err((-32601, format!("method not found: {method}"))),
     };
     Some(match result {
         Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
-        Err((code, message)) => error_reply(id, code, &message),
+        Err((code, message)) => error_reply(id, code, &message, None),
     })
 }
 
-fn initialize(params: &Value) -> Value {
-    let requested = params.get("protocolVersion").and_then(Value::as_str);
-    let version = requested
-        .filter(|v| PROTOCOL_VERSIONS.contains(v))
-        .unwrap_or(PROTOCOL_VERSIONS[0]);
+fn requested_protocol_version<'a>(
+    params: &'a Value,
+    header_version: Option<&'a str>,
+) -> Option<&'a str> {
+    params
+        .get("_meta")
+        .and_then(|m| m.get(PROTOCOL_VERSION_META_KEY))
+        .and_then(Value::as_str)
+        .or(header_version)
+}
+
+fn server_meta() -> Value {
     json!({
-        "protocolVersion": version,
+        SERVER_INFO_META_KEY: {
+            "name": "twingym",
+            "version": env!("CARGO_PKG_VERSION"),
+        }
+    })
+}
+
+fn discover() -> Value {
+    json!({
+        "resultType": "complete",
+        "supportedVersions": [PROTOCOL_VERSION],
         "capabilities": {"tools": {"listChanged": false}},
-        "serverInfo": {"name": "twingym", "version": env!("CARGO_PKG_VERSION")},
-        "instructions": "Control a local TwinGym world: inspect state and the request log, \
-            reset or seed fixtures, snapshot and restore, advance the clock, inject chaos, \
-            check invariants, and save or load .pod files.",
+        "_meta": server_meta(),
+        "instructions": SERVER_INSTRUCTIONS,
+        "ttlMs": 3_600_000,
+        "cacheScope": "public",
     })
 }
 
@@ -136,13 +296,26 @@ async fn call_tool(params: &Value, control: &mut Control) -> Result<Value, (i64,
         Err(e) => (true, e),
     };
     let text = serde_json::to_string_pretty(&body).unwrap_or_default();
-    Ok(json!({"content": [{"type": "text", "text": text}], "isError": is_error}))
+    let mut result = json!({
+        "resultType": "complete",
+        "content": [{"type": "text", "text": text}],
+        "isError": is_error,
+        "_meta": server_meta(),
+    });
+    if body.is_object() {
+        result["structuredContent"] = body;
+    }
+    Ok(result)
 }
 
 fn invalid(id: Value, message: &str) -> Value {
-    error_reply(id, -32600, &format!("invalid request: {message}"))
+    error_reply(id, -32600, &format!("invalid request: {message}"), None)
 }
 
-fn error_reply(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+fn error_reply(id: Value, code: i64, message: &str, data: Option<Value>) -> Value {
+    let mut err = json!({"code": code, "message": message});
+    if let Some(data) = data {
+        err["data"] = data;
+    }
+    json!({"jsonrpc": "2.0", "id": id, "error": err})
 }

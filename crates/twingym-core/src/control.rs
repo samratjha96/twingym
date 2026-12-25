@@ -496,7 +496,22 @@ async fn list_webhooks(
     Query(q): Query<ServiceQuery>,
 ) -> Response {
     match state.world.list_webhooks(q.service.as_deref()) {
-        Ok(webhooks) => Json(json!({"webhooks": webhooks})).into_response(),
+        Ok(webhooks) => {
+            let redacted: Vec<Value> = webhooks
+                .into_iter()
+                .map(|w| {
+                    json!({
+                        "id": w.id,
+                        "service": w.service,
+                        "url": w.url,
+                        "events": w.events,
+                        "has_secret": w.secret.is_some(),
+                        "created_at": w.created_at,
+                    })
+                })
+                .collect();
+            Json(json!({"webhooks": redacted})).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),

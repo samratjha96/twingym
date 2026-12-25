@@ -373,6 +373,10 @@ fn emit_webhook(
     url: &str,
     data: Value,
 ) -> Result<()> {
+    let webhook_ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or_else(|_| world.now() * 1000);
     world
         .emit_webhook(
             "linear",
@@ -381,6 +385,7 @@ fn emit_webhook(
                 "action": action,
                 "type": event_type,
                 "createdAt": timestamp(world.now()),
+                "webhookTimestamp": webhook_ts_ms,
                 "data": data,
                 "url": url,
             }),

@@ -10,7 +10,7 @@ TwinGym runs stateful, deterministic local twins of third-party APIs (**Stripe**
 - **Event-driven webhooks for AI agents (`/_twin/webhooks`)**: Subscribe any local loopback callback (`http://127.0.0.1:<port>/webhook`) to domain events emitted by Linear (`Issue`, `Comment`), GitHub (`issues`, `issue_comment`, `pull_request`, `pull_request_review`), Slack (`message`, `app_mention`), and Stripe (`invoice.paid`, `charge.refunded`, etc.) with service-native HMAC signatures. Build and test event-driven agentic bots without enterprise accounts or sandboxes.
 - **Deterministic multi-service worlds**: Stripe, GitHub, Linear, and Slack share one SQLite database, one virtual clock (with clock-driven Stripe trial expiry and subscription renewal), and atomic `snapshot` / `restore` / `.pod` export and import.
 - **Adversarial chaos and business invariants**: `GET /_twin/services` advertises exact `chaos_operations` keys and `POST /_twin/chaos` rejects unknown operation names with `400`. Inject seeded rate limits (`429`), latency, and `fail_after_commit` (`502` after the write succeeds), then run SQL invariants to catch over-refunds, orphaned comments, broken thread parents, or invalid references.
-- **Native AI agent control (`twingym mcp` + Web Console)**: Ships a stdio MCP server (16 tools) for Claude Code, Codex, and OpenCode, an agent skill in `skills/twingym/SKILL.md`, and an embedded descriptor-driven Web Console at `http://127.0.0.1:5110/`.
+- **Native AI agent control (MCP `2026-07-28` + Web Console)**: Ships a stateless MCP `2026-07-28` server (16 tools with `server/discover`, tool annotations, and `structuredContent`) over both stdio (`twingym mcp`) and Streamable HTTP (`POST /_twin/mcp`), an agent skill in `skills/twingym/SKILL.md`, and an embedded descriptor-driven Web Console at `http://127.0.0.1:5110/`.
 - **Self-hosted ready**: Single static `FROM scratch` Docker image with `TWINGYM_ADMIN_TOKEN` control-plane authentication and an optional LocalStack AWS sidecar in `docker-compose.yml`.
 
 ## Quick start
@@ -100,12 +100,13 @@ When `TWINGYM_ADMIN_TOKEN` is set, all control routes except `/_twin/health` req
 - `POST /_twin/webhooks` (`{service, url, events?, secret?}`) / `GET /_twin/webhooks` / `DELETE /_twin/webhooks/{id}`
 - `GET /_twin/webhooks/deliveries?service=<name>`
 - `GET /_twin/pod/export` / `POST /_twin/pod/import`
+- `POST /_twin/mcp` (stateless Streamable HTTP MCP `2026-07-28` endpoint)
 
 ## Workspace layout
 
 - `crates/twingym-core`: Deterministic SQLite `World` engine, `Twin` trait, `ChaosEngine`, SQL invariant checker, loopback webhook outbox, `.pod` serialization, host router, and `/_twin/*` control plane.
 - `crates/twingym-proxy`: Ephemeral local CA and HTTPS MITM intercept gateway (`twingym exec`).
-- `crates/twingym-mcp`: Local stdio MCP server (`twingym mcp`, 16 tools) and embedded Web Console.
+- `crates/twingym-mcp`: Stateless MCP `2026-07-28` server (stdio `twingym mcp` + Streamable HTTP `POST /_twin/mcp`, 16 tools) and embedded Web Console.
 - `crates/twin-stripe`: Stateful Stripe `/v1` twin and opt-in live parity harness.
 - `crates/twin-github`: Stateful GitHub REST twin.
 - `crates/twin-linear`: Stateful Linear GraphQL twin.

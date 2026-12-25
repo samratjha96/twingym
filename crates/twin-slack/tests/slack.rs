@@ -591,9 +591,18 @@ async fn delivers_slack_events_after_commit_even_if_the_response_fails() {
         let event_type = headers["x-twingym-event"].to_str().unwrap().to_owned();
         let signature = headers["x-slack-signature"].to_str().unwrap();
         assert_eq!(signature.strip_prefix("v0=").unwrap().len(), 64);
-        assert_eq!(
-            headers["x-slack-request-timestamp"].to_str().unwrap(),
-            app.world.now().to_string()
+        let slack_ts: i64 = headers["x-slack-request-timestamp"]
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let wall_now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            (wall_now - slack_ts).abs() <= 10,
+            "x-slack-request-timestamp {slack_ts} should be near wall-clock {wall_now}"
         );
         assert_eq!(envelope["type"], "event_callback");
         assert_eq!(envelope["team_id"], TEAM);

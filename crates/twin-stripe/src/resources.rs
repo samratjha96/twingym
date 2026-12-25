@@ -18,13 +18,16 @@ pub(crate) fn list(ctx: &Context<'_>, resource: Resource, params: &Value) -> Res
     let (filters, active, status) = match resource {
         Resource::Customer => (&["email"][..], None, None),
         Resource::Product | Resource::Price => (&["product"][..], flag(params, "active")?, None),
-        Resource::PaymentIntent | Resource::Charge | Resource::Subscription | Resource::Invoice => {
-            (
-                &["customer", "payment_intent"][..],
-                None,
-                text(params, "status")?,
-            )
-        }
+        Resource::PaymentIntent | Resource::Charge | Resource::Subscription => (
+            &["customer", "payment_intent"][..],
+            None,
+            text(params, "status")?,
+        ),
+        Resource::Invoice => (
+            &["customer", "payment_intent", "subscription"][..],
+            None,
+            text(params, "status")?,
+        ),
         Resource::Refund => (&["charge", "payment_intent"][..], None, None),
         Resource::Dispute => (
             &["charge", "payment_intent"][..],

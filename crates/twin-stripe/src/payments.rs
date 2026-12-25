@@ -323,6 +323,19 @@ pub(crate) fn refund(ctx: &mut Context<'_>, params: &Value) -> Result {
             "Refund amount exceeds the unrefunded amount on this charge.",
         ));
     }
+    if charge["disputed"] == true
+        || ctx
+            .world
+            .list(Resource::Dispute.table())?
+            .iter()
+            .any(|d| d["charge"].as_str() == Some(charge_id.as_str()))
+    {
+        return Err(Error::invalid(
+            "charge_disputed",
+            "charge",
+            "This charge has been disputed and cannot be refunded.",
+        ));
+    }
     let reason = text(params, "reason")?;
     if reason.is_some_and(|r| !matches!(r, "duplicate" | "fraudulent" | "requested_by_customer")) {
         return Err(Error::invalid_value("reason"));

@@ -94,15 +94,17 @@ async fn endpoint(
             "method_not_supported",
         ));
     }
-    let bearer = has_bearer(req.headers());
+    let bearer = extract_bearer(req.headers());
     let params = Params::extract(req).await?;
-    if !bearer
-        && params
-            .string("token")
-            .is_none_or(|token| token.trim().is_empty())
-    {
-        return Err(ApiError::Slack("not_authed"));
-    }
+    let token = bearer
+        .or_else(|| {
+            params
+                .string("token")
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        })
+        .ok_or(ApiError::Slack("not_authed"))?;
 
     let _op = world.lock_op();
     if world.should_rate_limit(SERVICE) {
@@ -113,7 +115,8 @@ async fn endpoint(
         response.extensions_mut().insert(Fault("rate_limit"));
         return Ok(response);
     }
-    let result = call(&world, &method, &params)?;
+    let caller = resolve_caller(&world, &token)?;
+    let result = call(&world, &method, &params, &caller)?;
     if verb == Method::POST {
         let operation = format!("POST /api/{method}");
         if CHAOS_OPERATIONS.contains(&operation.as_str())
@@ -127,17 +130,45 @@ async fn endpoint(
     Ok(Json(result).into_response())
 }
 
-fn has_bearer(headers: &HeaderMap) -> bool {
+fn extract_bearer(headers: &HeaderMap) -> Option<String> {
     let mut parts = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default()
         .split_ascii_whitespace();
-    parts
-        .next()
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"))
-        && parts.next().is_some()
-        && parts.next().is_none()
+    let scheme = parts.next()?;
+    let token = parts.next()?;
+    if scheme.eq_ignore_ascii_case("Bearer") && parts.next().is_none() && !token.is_empty() {
+        Some(token.to_owned())
+    } else {
+        None
+    }
+}
+
+fn resolve_caller(world: &World, token: &str) -> Result<String> {
+    let Some(suffix) = token.strip_prefix("xoxp-") else {
+        return Ok(BOT_USER.to_string());
+    };
+    let users = world.list(USERS)?;
+    if !suffix.is_empty()
+        && let Some(found) = users.iter().find(|u| {
+            u["id"].as_str() == Some(suffix)
+                || u["name"]
+                    .as_str()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(suffix))
+        })
+        && let Some(id) = found["id"].as_str()
+    {
+        return Ok(id.to_string());
+    }
+    if let Some(human) = users
+        .iter()
+        .find(|u| u["is_bot"] != true && u["id"].as_str() != Some(BOT_USER))
+        && let Some(id) = human["id"].as_str()
+    {
+        return Ok(id.to_string());
+    }
+    Ok("U_HUMAN".to_string())
 }
 
 pub(crate) struct Params(Map<String, Value>);
@@ -240,12 +271,25 @@ impl Params {
     }
 }
 
-fn call(world: &World, method: &str, params: &Params) -> Result<Value> {
+fn call(world: &World, method: &str, params: &Params, caller: &str) -> Result<Value> {
     match method {
-        "auth.test" => Ok(json!({
-            "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": "twingym-bot",
-            "team_id": TEAM_ID, "user_id": BOT_USER, "bot_id": BOT_ID
-        })),
+        "auth.test" => {
+            if caller == BOT_USER {
+                Ok(json!({
+                    "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": "twingym-bot",
+                    "team_id": TEAM_ID, "user_id": BOT_USER, "bot_id": BOT_ID
+                }))
+            } else {
+                let user_name = world
+                    .get(USERS, caller)?
+                    .and_then(|u| u["name"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| caller.to_lowercase());
+                Ok(json!({
+                    "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": user_name,
+                    "team_id": TEAM_ID, "user_id": caller
+                }))
+            }
+        }
         "users.list" => {
             let mut users = world.list(USERS)?;
             let cursor = params.page(&mut users, "id")?;
@@ -281,8 +325,8 @@ fn call(world: &World, method: &str, params: &Params) -> Result<Value> {
         "conversations.create" => create_channel(world, params),
         "conversations.history" => messages::history(world, params, false),
         "conversations.replies" => messages::history(world, params, true),
-        "chat.postMessage" => messages::post(world, params),
-        "chat.update" => messages::update(world, params),
+        "chat.postMessage" => messages::post(world, params, caller),
+        "chat.update" => messages::update(world, params, caller),
         "reactions.add" => messages::add_reaction(world, params),
         "reactions.get" => messages::get_reactions(world, params),
         _ => Err(ApiError::Slack("unknown_method")),
