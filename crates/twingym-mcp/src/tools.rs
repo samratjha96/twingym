@@ -252,12 +252,31 @@ impl Control {
                     .await
             }
             "snapshot" => {
-                let capture = self.capture().await?;
-                let out = self.post("/snapshot", json!({})).await?;
+                let out = self.post("/snapshot?include_state=true", json!({})).await?;
                 if let Some(id) = out["snapshot_id"].as_str() {
-                    self.snapshot_captures.insert(id.to_string(), capture);
+                    if let (Some(clock), Some(svcs)) =
+                        (out["clock"].as_i64(), out["services"].as_object())
+                    {
+                        let mut services = BTreeMap::new();
+                        for (svc, tables_val) in svcs {
+                            let mut tables = BTreeMap::new();
+                            if let Some(obj) = tables_val.as_object() {
+                                for (table, rows) in obj {
+                                    tables.insert(
+                                        table.clone(),
+                                        rows.as_array().cloned().unwrap_or_default(),
+                                    );
+                                }
+                            }
+                            services.insert(svc.clone(), tables);
+                        }
+                        self.snapshot_captures
+                            .insert(id.to_string(), Capture { clock, services });
+                    }
+                    Ok(json!({"snapshot_id": id}))
+                } else {
+                    Ok(out)
                 }
-                Ok(out)
             }
             "restore" => {
                 let id = req_str(args, "snapshot_id")?;

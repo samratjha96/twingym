@@ -192,11 +192,21 @@ struct ResetReq {
     seeds: Vec<SeedReq>,
 }
 
-async fn reset_world(
-    State(state): State<ControlState>,
-    body: Option<Json<ResetReq>>,
-) -> Response {
-    let req = body.map(|b| b.0).unwrap_or_default();
+async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes) -> Response {
+    let req: ResetReq = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ResetReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid reset payload: {e}")})),
+                )
+                    .into_response();
+            }
+        }
+    };
     let mut plan: Vec<(&Arc<dyn Twin>, String)> = Vec::new();
     if req.service.is_some() || req.fixture.is_some() {
         let name = req.service.as_ref().or_else(|| state.twin_order.first());
@@ -293,9 +303,41 @@ async fn seed_world(State(state): State<ControlState>, Json(req): Json<SeedReq>)
     }
 }
 
-async fn create_snapshot(State(state): State<ControlState>) -> Response {
-    match state.world.snapshot() {
-        Ok(id) => Json(json!({"snapshot_id": id})).into_response(),
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SnapshotQuery {
+    #[serde(default)]
+    include_state: bool,
+}
+
+async fn create_snapshot(
+    State(state): State<ControlState>,
+    Query(q): Query<SnapshotQuery>,
+) -> Response {
+    let _op = state.world.lock_op();
+    match state.world.snapshot_unlocked() {
+        Ok(id) => {
+            if !q.include_state {
+                return Json(json!({"snapshot_id": id})).into_response();
+            }
+            let mut services = serde_json::Map::new();
+            for name in state.twin_order.iter() {
+                if let Some(twin) = state.twins.get(name) {
+                    let mut tables = serde_json::Map::new();
+                    for res in twin.resources() {
+                        let rows = state.world.list(&res.table).unwrap_or_default();
+                        tables.insert(res.table, Value::Array(rows));
+                    }
+                    services.insert(name.clone(), Value::Object(tables));
+                }
+            }
+            Json(json!({
+                "snapshot_id": id,
+                "clock": state.world.now(),
+                "services": services,
+            }))
+            .into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"error": e.to_string()})),
@@ -359,11 +401,21 @@ async fn set_chaos(State(state): State<ControlState>, Json(req): Json<ChaosReq>)
     Json(json!({"ok": true, "service": svc})).into_response()
 }
 
-async fn check_invariants(
-    State(state): State<ControlState>,
-    body: Option<Json<ServiceQuery>>,
-) -> Response {
-    let req = body.map(|b| b.0).unwrap_or(ServiceQuery { service: None });
+async fn check_invariants(State(state): State<ControlState>, body: axum::body::Bytes) -> Response {
+    let req: ServiceQuery = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        ServiceQuery { service: None }
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": format!("invalid invariants payload: {e}")})),
+                )
+                    .into_response();
+            }
+        }
+    };
     let mut all = serde_json::Map::new();
     let names: Vec<String> = match req.service {
         Some(s) => vec![s],

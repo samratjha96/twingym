@@ -12,6 +12,15 @@ pub fn build_app(
     twins: Vec<Arc<dyn Twin>>,
     admin_token: Option<String>,
 ) -> Router {
+    build_app_with_console(world, twins, admin_token, None)
+}
+
+pub fn build_app_with_console(
+    world: Arc<World>,
+    twins: Vec<Arc<dyn Twin>>,
+    admin_token: Option<String>,
+    console: Option<Router>,
+) -> Router {
     let mut twin_map = HashMap::new();
     let mut twin_order = Vec::new();
     let mut host_routers: HashMap<String, Router> = HashMap::new();
@@ -40,9 +49,12 @@ pub fn build_app(
         admin_token,
     };
 
-    let base = Router::new()
+    let mut base = Router::new()
         .nest("/_twin", control_router(ctrl_state))
         .merge(mounted);
+    if let Some(console) = console {
+        base = base.merge(console);
+    }
 
     let host_routers = Arc::new(host_routers);
     let fallback_app = base.clone();

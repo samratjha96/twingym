@@ -401,7 +401,7 @@ impl World {
                 pod.version
             )));
         }
-        if pod.id_counter == u64::MAX {
+        if pod.id_counter > i64::MAX as u64 {
             return Err(CoreError::InvalidArgument(
                 "pod id_counter out of range".to_string(),
             ));
@@ -425,6 +425,10 @@ impl World {
 
     pub fn snapshot(&self) -> Result<String, CoreError> {
         let _op = self.lock_op();
+        self.snapshot_unlocked()
+    }
+
+    pub(crate) fn snapshot_unlocked(&self) -> Result<String, CoreError> {
         let pod = self.export_pod_unlocked()?;
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.snapshot_seq += 1;

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use twin_github::GitHubTwin;
 use twin_linear::LinearTwin;
 use twin_stripe::StripeTwin;
-use twingym_core::{build_app, Twin, World};
+use twingym_core::{build_app_with_console, Twin, World};
 
 #[derive(Parser)]
 #[command(name = "twingym", version, about = "Open-source LocalStack for SaaS & Agent APIs")]
@@ -82,7 +82,12 @@ async fn main() -> Result<()> {
                 world.seed_service(twin.as_ref(), fixture)?;
                 tracing::info!("Seeded {svc}:{fixture}");
             }
-            let app = build_app(world, twins, admin_token).merge(twingym_mcp::console_router());
+            let app = build_app_with_console(
+                world,
+                twins,
+                admin_token,
+                Some(twingym_mcp::console_router()),
+            );
             let addr = format!("{bind}:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;
             tracing::info!("TwinGym listening on http://{addr}");

@@ -47,8 +47,8 @@ impl ChaosState {
 
     fn next_f64(&mut self) -> f64 {
         let mut rng = ChaCha8Rng::seed_from_u64(self.config.seed);
-        rng.set_word_pos(self.draws as u128 * 2);
-        self.draws += 1;
+        rng.set_word_pos((self.draws as u128) * 2);
+        self.draws = self.draws.wrapping_add(1);
         rng.r#gen::<f64>()
     }
 

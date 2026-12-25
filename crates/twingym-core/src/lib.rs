@@ -5,7 +5,7 @@ pub mod error;
 pub mod twin;
 pub mod world;
 
-pub use app::build_app;
+pub use app::{build_app, build_app_with_console};
 pub use chaos::{ChaosConfig, ChaosState};
 pub use error::CoreError;
 pub use twin::{InvariantResult, InvariantSpec, ParityCheck, ParityReport, ResourceSpec, Twin};
