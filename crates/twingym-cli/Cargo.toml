@@ -17,6 +17,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 twin-github = { path = "../twin-github" }
 twin-linear = { path = "../twin-linear" }
+twin-slack = { path = "../twin-slack" }
 twin-stripe = { path = "../twin-stripe" }
 twingym-core = { path = "../twingym-core" }
 twingym-mcp = { path = "../twingym-mcp" }

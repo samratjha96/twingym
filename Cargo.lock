@@ -2100,6 +2100,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "twin-slack"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "twingym-core",
+]
+
+[[package]]
 name = "twin-stripe"
 version = "0.1.0"
 dependencies = [
@@ -2128,6 +2141,7 @@ dependencies = [
  "tracing-subscriber",
  "twin-github",
  "twin-linear",
+ "twin-slack",
  "twin-stripe",
  "twingym-core",
  "twingym-mcp",
@@ -2140,12 +2154,15 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "hex",
+ "hmac",
  "http",
  "rand 0.8.8",
  "rand_chacha",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
  "tokio",
  "tower",

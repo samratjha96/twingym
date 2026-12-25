@@ -3,6 +3,7 @@ use clap::{Parser, Subcommand};
 use std::sync::Arc;
 use twin_github::GitHubTwin;
 use twin_linear::LinearTwin;
+use twin_slack::SlackTwin;
 use twin_stripe::StripeTwin;
 use twingym_core::{Twin, World, build_app_with_console};
 
@@ -52,6 +53,7 @@ fn default_twins() -> Vec<Arc<dyn Twin>> {
         Arc::new(StripeTwin),
         Arc::new(GitHubTwin),
         Arc::new(LinearTwin),
+        Arc::new(SlackTwin),
     ]
 }
 

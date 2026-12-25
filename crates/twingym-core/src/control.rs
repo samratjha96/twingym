@@ -2,11 +2,11 @@ use crate::chaos::ChaosConfig;
 use crate::error::CoreError;
 use crate::twin::Twin;
 use crate::world::{World, WorldPod};
-use axum::extract::{DefaultBodyLimit, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,6 +33,9 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/clock/advance", post(advance_clock))
         .route("/chaos", post(set_chaos))
         .route("/invariants/check", post(check_invariants))
+        .route("/webhooks", get(list_webhooks).post(register_webhook))
+        .route("/webhooks/deliveries", get(list_webhook_deliveries))
+        .route("/webhooks/{id}", delete(delete_webhook))
         .route("/pod/export", get(export_pod))
         .route(
             "/pod/import",
@@ -397,7 +400,12 @@ struct ClockReq {
 }
 
 async fn advance_clock(State(state): State<ControlState>, Json(req): Json<ClockReq>) -> Response {
-    match state.world.advance_clock(req.seconds) {
+    let ordered: Vec<Arc<dyn Twin>> = state
+        .twin_order
+        .iter()
+        .filter_map(|name| state.twins.get(name).cloned())
+        .collect();
+    match state.world.advance_clock_with_twins(req.seconds, &ordered) {
         Ok(clock) => Json(json!({"clock": clock})).into_response(),
         Err(e) => (
             StatusCode::BAD_REQUEST,
@@ -419,15 +427,112 @@ async fn set_chaos(State(state): State<ControlState>, Json(req): Json<ChaosReq>)
     let Some(svc) = req.service.or_else(|| state.twin_order.first().cloned()) else {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "no services"}))).into_response();
     };
-    if !state.twins.contains_key(&svc) {
+    let Some(twin) = state.twins.get(&svc) else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error": format!("unknown service '{svc}'")})),
         )
             .into_response();
+    };
+    let valid_ops = twin.chaos_operations();
+    for op in req
+        .config
+        .fail_after_commit
+        .keys()
+        .chain(req.config.fail_after_commit_once.keys())
+    {
+        if !valid_ops.contains(&op.as_str()) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": format!("unknown chaos operation '{op}' for service '{svc}'"),
+                    "valid_operations": valid_ops,
+                })),
+            )
+                .into_response();
+        }
     }
     state.world.set_chaos(&svc, req.config);
     Json(json!({"ok": true, "service": svc})).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterWebhookReq {
+    service: String,
+    url: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    secret: Option<String>,
+}
+
+async fn register_webhook(
+    State(state): State<ControlState>,
+    Json(req): Json<RegisterWebhookReq>,
+) -> Response {
+    if !state.twins.contains_key(&req.service) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown service '{}'", req.service)})),
+        )
+            .into_response();
+    }
+    match state
+        .world
+        .register_webhook(&req.service, &req.url, req.events, req.secret)
+    {
+        Ok(sub) => (StatusCode::CREATED, Json(sub)).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_webhooks(
+    State(state): State<ControlState>,
+    Query(q): Query<ServiceQuery>,
+) -> Response {
+    match state.world.list_webhooks(q.service.as_deref()) {
+        Ok(webhooks) => Json(json!({"webhooks": webhooks})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_webhook(State(state): State<ControlState>, Path(id): Path<String>) -> Response {
+    match state.world.delete_webhook(&id) {
+        Ok(true) => Json(json!({"ok": true, "id": id})).into_response(),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown webhook '{id}'")})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn list_webhook_deliveries(
+    State(state): State<ControlState>,
+    Query(q): Query<ServiceQuery>,
+) -> Response {
+    match state.world.webhook_deliveries(q.service.as_deref()) {
+        Ok(deliveries) => Json(json!({"deliveries": deliveries})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
 }
 
 async fn check_invariants(State(state): State<ControlState>, body: axum::body::Bytes) -> Response {

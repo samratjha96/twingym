@@ -38,6 +38,31 @@ pub struct IdempotencyRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookSubscription {
+    pub id: String,
+    pub service: String,
+    pub url: String,
+    #[serde(default)]
+    pub events: Vec<String>,
+    #[serde(default)]
+    pub secret: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WebhookDelivery {
+    pub seq: i64,
+    pub service: String,
+    pub url: String,
+    pub event_type: String,
+    pub payload: Value,
+    pub headers: Value,
+    pub deliver_at: i64,
+    pub attempts: i64,
+    pub delivered: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldPod {
     pub version: u32,
     pub clock: i64,
@@ -58,7 +83,7 @@ struct WorldInner {
 
 pub struct World {
     op_lock: Mutex<()>,
-    inner: Mutex<WorldInner>,
+    inner: Arc<Mutex<WorldInner>>,
 }
 
 impl World {
@@ -74,7 +99,7 @@ impl World {
         init_schema(&conn, &resources)?;
         Ok(Self {
             op_lock: Mutex::new(()),
-            inner: Mutex::new(WorldInner {
+            inner: Arc::new(Mutex::new(WorldInner {
                 conn,
                 clock,
                 id_counter: 0,
@@ -82,7 +107,7 @@ impl World {
                 snapshots: HashMap::new(),
                 snapshot_seq: 0,
                 resources,
-            }),
+            })),
         })
     }
 
@@ -483,7 +508,7 @@ impl World {
             .clone();
         let staged = Self {
             op_lock: Mutex::new(()),
-            inner: Mutex::new(WorldInner {
+            inner: Arc::new(Mutex::new(WorldInner {
                 conn,
                 clock: pod.clock,
                 id_counter: pod.id_counter,
@@ -491,15 +516,15 @@ impl World {
                 snapshots: HashMap::new(),
                 snapshot_seq: 0,
                 resources,
-            }),
+            })),
         };
         let seeded = twin.seed_fixture(&staged, fixture)?;
-        let staged_inner = staged.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut staged_inner = staged.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        live.conn = staged_inner.conn;
+        std::mem::swap(&mut live.conn, &mut staged_inner.conn);
         live.clock = staged_inner.clock;
         live.id_counter = staged_inner.id_counter;
-        live.chaos = staged_inner.chaos;
+        std::mem::swap(&mut live.chaos, &mut staged_inner.chaos);
         Ok(seeded)
     }
 
@@ -520,15 +545,307 @@ impl World {
 
     pub(crate) fn commit_reset(&self, replacement: Self) {
         let _op = self.lock_op();
-        let mut replacement = replacement
-            .inner
-            .into_inner()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut replacement = replacement.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut live = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Keep snapshot IDs unique across resets, even though the snapshots are cleared.
         replacement.snapshot_seq = live.snapshot_seq;
-        std::mem::swap(&mut *live, &mut replacement);
+        std::mem::swap(&mut *live, &mut *replacement);
     }
+
+    pub fn advance_clock_with_twins(
+        &self,
+        seconds: i64,
+        twins: &[Arc<dyn Twin>],
+    ) -> Result<i64, CoreError> {
+        let _op = self.lock_op();
+        let (prev_time, new_time) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = inner.clock;
+            let next = prev
+                .checked_add(seconds)
+                .ok_or_else(|| CoreError::InvalidArgument("clock overflow".to_string()))?;
+            inner.clock = next;
+            (prev, next)
+        };
+        for twin in twins {
+            twin.on_clock_advance(self, prev_time, new_time)?;
+        }
+        Ok(new_time)
+    }
+
+    pub fn register_webhook(
+        &self,
+        service: &str,
+        url: &str,
+        events: Vec<String>,
+        secret: Option<String>,
+    ) -> Result<WebhookSubscription, CoreError> {
+        let parsed = validate_loopback_webhook_url(url)?;
+        let _op = self.lock_op();
+        let id = self.next_id("whsub");
+        let created_at = self.now();
+        let events_json = serde_json::to_string(&events)?;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.conn.execute(
+            "INSERT INTO twin_webhooks (id, service, url, events, secret, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                service,
+                parsed.as_str(),
+                events_json,
+                secret,
+                created_at
+            ],
+        )?;
+        Ok(WebhookSubscription {
+            id,
+            service: service.to_string(),
+            url: parsed.to_string(),
+            events,
+            secret,
+            created_at,
+        })
+    }
+
+    pub fn list_webhooks(
+        &self,
+        service: Option<&str>,
+    ) -> Result<Vec<WebhookSubscription>, CoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (sql, bound): (&str, Vec<&str>) = match service {
+            Some(s) => (
+                "SELECT id, service, url, events, secret, created_at FROM twin_webhooks WHERE service = ?1 ORDER BY rowid ASC",
+                vec![s],
+            ),
+            None => (
+                "SELECT id, service, url, events, secret, created_at FROM twin_webhooks ORDER BY rowid ASC",
+                vec![],
+            ),
+        };
+        let mut stmt = inner.conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |r| {
+            let events_str: String = r.get(3)?;
+            Ok(WebhookSubscription {
+                id: r.get(0)?,
+                service: r.get(1)?,
+                url: r.get(2)?,
+                events: serde_json::from_str(&events_str).unwrap_or_default(),
+                secret: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_webhook(&self, id: &str) -> Result<bool, CoreError> {
+        let _op = self.lock_op();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let changed = inner
+            .conn
+            .execute("DELETE FROM twin_webhooks WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
+    pub fn webhook_deliveries(
+        &self,
+        service: Option<&str>,
+    ) -> Result<Vec<WebhookDelivery>, CoreError> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let (sql, bound): (&str, Vec<&str>) = match service {
+            Some(s) => (
+                "SELECT seq, service, url, event_type, payload, headers, deliver_at, attempts, delivered
+                 FROM twin_outbox WHERE service = ?1 ORDER BY seq ASC",
+                vec![s],
+            ),
+            None => (
+                "SELECT seq, service, url, event_type, payload, headers, deliver_at, attempts, delivered
+                 FROM twin_outbox ORDER BY seq ASC",
+                vec![],
+            ),
+        };
+        let mut stmt = inner.conn.prepare(sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(bound), |r| {
+            let payload_str: String = r.get(4)?;
+            let headers_str: String = r.get(5)?;
+            let delivered: i64 = r.get(8)?;
+            Ok(WebhookDelivery {
+                seq: r.get(0)?,
+                service: r.get(1)?,
+                url: r.get(2)?,
+                event_type: r.get(3)?,
+                payload: serde_json::from_str(&payload_str).unwrap_or(Value::Null),
+                headers: serde_json::from_str(&headers_str).unwrap_or(Value::Null),
+                deliver_at: r.get(6)?,
+                attempts: r.get(7)?,
+                delivered: delivered != 0,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn emit_webhook(
+        &self,
+        service: &str,
+        event_type: &str,
+        payload: &Value,
+    ) -> Result<(), CoreError> {
+        let subs = self.list_webhooks(Some(service))?;
+        let matching: Vec<WebhookSubscription> = subs
+            .into_iter()
+            .filter(|s| s.events.is_empty() || s.events.iter().any(|e| e == event_type || e == "*"))
+            .collect();
+        if matching.is_empty() {
+            return Ok(());
+        }
+        let now = self.now();
+        let body_str = serde_json::to_string(payload)?;
+        struct PendingWebhook {
+            seq: i64,
+            url: String,
+            headers: Vec<(String, String)>,
+        }
+        let mut pending: Vec<PendingWebhook> = Vec::new();
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for sub in matching {
+                let headers = build_webhook_headers(
+                    service,
+                    event_type,
+                    now,
+                    &body_str,
+                    sub.secret.as_deref(),
+                );
+                let headers_map: serde_json::Map<String, Value> = headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect();
+                let headers_json = serde_json::to_string(&Value::Object(headers_map))?;
+                inner.conn.execute(
+                    "INSERT INTO twin_outbox (service, url, event_type, payload, headers, deliver_at, attempts, delivered)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, 0)",
+                    params![service, sub.url, event_type, body_str, headers_json, now],
+                )?;
+                let seq = inner.conn.last_insert_rowid();
+                pending.push(PendingWebhook {
+                    seq,
+                    url: sub.url,
+                    headers,
+                });
+            }
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            for item in pending {
+                let inner = Arc::clone(&self.inner);
+                let body = body_str.clone();
+                handle.spawn(async move {
+                    let delivered = deliver_loopback_webhook(&item.url, &item.headers, body).await;
+                    let guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = guard.conn.execute(
+                        "UPDATE twin_outbox SET attempts = attempts + 1, delivered = ?1 WHERE seq = ?2",
+                        params![if delivered { 1 } else { 0 }, item.seq],
+                    );
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_loopback_webhook_url(url: &str) -> Result<reqwest::Url, CoreError> {
+    let parsed = reqwest::Url::parse(url)
+        .map_err(|e| CoreError::InvalidArgument(format!("invalid webhook url: {e}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(CoreError::InvalidArgument(
+            "webhook url must use http or https".to_string(),
+        ));
+    }
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| CoreError::InvalidArgument("webhook url missing host".to_string()))?;
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(ip) if ip.is_loopback() => Ok(parsed),
+        _ => Err(CoreError::InvalidArgument(
+            "webhook url must target a loopback IP (127.0.0.1 or ::1)".to_string(),
+        )),
+    }
+}
+
+fn build_webhook_headers(
+    service: &str,
+    event_type: &str,
+    timestamp: i64,
+    body: &str,
+    secret: Option<&str>,
+) -> Vec<(String, String)> {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+    type HmacSha256 = Hmac<Sha256>;
+
+    let mut headers = vec![
+        ("content-type".to_string(), "application/json".to_string()),
+        ("x-twingym-service".to_string(), service.to_string()),
+        ("x-twingym-event".to_string(), event_type.to_string()),
+    ];
+    if service == "github" {
+        headers.push(("x-github-event".to_string(), event_type.to_string()));
+    } else if service == "linear" {
+        headers.push(("linear-event".to_string(), event_type.to_string()));
+    }
+    if let Some(secret) = secret {
+        let sign = |msg: &str| -> String {
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("hmac key");
+            mac.update(msg.as_bytes());
+            hex::encode(mac.finalize().into_bytes())
+        };
+        let sig = sign(body);
+        headers.push(("x-twingym-signature".to_string(), format!("sha256={sig}")));
+        match service {
+            "github" => headers.push(("x-hub-signature-256".to_string(), format!("sha256={sig}"))),
+            "linear" => headers.push(("linear-signature".to_string(), sig)),
+            "stripe" => {
+                let s = sign(&format!("{timestamp}.{body}"));
+                headers.push((
+                    "stripe-signature".to_string(),
+                    format!("t={timestamp},v1={s}"),
+                ));
+            }
+            "slack" => {
+                let s = sign(&format!("v0:{timestamp}:{body}"));
+                headers.push((
+                    "x-slack-request-timestamp".to_string(),
+                    timestamp.to_string(),
+                ));
+                headers.push(("x-slack-signature".to_string(), format!("v0={s}")));
+            }
+            _ => {}
+        }
+    }
+    headers
+}
+
+async fn deliver_loopback_webhook(url: &str, headers: &[(String, String)], body: String) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    else {
+        return false;
+    };
+    let mut req = client.post(url).body(body);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    matches!(req.send().await, Ok(resp) if resp.status().is_success())
 }
 
 fn deserialize_pod_database(bytes: &[u8]) -> Result<Connection, CoreError> {
@@ -614,6 +931,14 @@ fn init_schema(conn: &Connection, resources: &[ResourceSpec]) -> Result<(), Core
             deliver_at INTEGER NOT NULL,
             attempts INTEGER NOT NULL DEFAULT 0,
             delivered INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS twin_webhooks (
+            id TEXT PRIMARY KEY,
+            service TEXT NOT NULL,
+            url TEXT NOT NULL,
+            events TEXT NOT NULL,
+            secret TEXT,
+            created_at INTEGER NOT NULL
         );",
     )?;
     for res in resources {

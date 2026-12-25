@@ -59,6 +59,17 @@ pub trait Twin: Send + Sync + 'static {
     fn fixtures(&self) -> Vec<&'static str> {
         Vec::new()
     }
+    fn chaos_operations(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
+    fn on_clock_advance(
+        &self,
+        _world: &World,
+        _prev_time: i64,
+        _new_time: i64,
+    ) -> Result<(), CoreError> {
+        Ok(())
+    }
     fn seed_fixture(&self, _world: &World, fixture: &str) -> Result<Value, CoreError> {
         Err(CoreError::InvalidArgument(format!(
             "unknown fixture '{fixture}' for service '{}'",
@@ -75,6 +86,7 @@ pub trait Twin: Send + Sync + 'static {
             "hosts": self.hosts(),
             "resources": self.resources(),
             "fixtures": self.fixtures(),
+            "chaos_operations": self.chaos_operations(),
             "invariants": self.invariants().iter().map(|i| serde_json::json!({
                 "name": i.name,
                 "description": i.description,
