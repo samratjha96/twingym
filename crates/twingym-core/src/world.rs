@@ -1,7 +1,7 @@
 use crate::chaos::{ChaosConfig, ChaosState};
 use crate::error::CoreError;
 use crate::twin::{InvariantResult, ResourceSpec, Twin};
-use rusqlite::{params, Connection, DatabaseName};
+use rusqlite::{Connection, DatabaseName, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -344,11 +344,8 @@ impl World {
         let mut results = Vec::new();
         for inv in twin.invariants() {
             let mut stmt = guard.conn.prepare(&inv.sql)?;
-            let col_names: Vec<String> = stmt
-                .column_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect();
+            let col_names: Vec<String> =
+                stmt.column_names().iter().map(|s| s.to_string()).collect();
             let mut rows = stmt.query([])?;
             let mut offending = Vec::new();
             while let Some(row) = rows.next()? {
@@ -408,7 +405,12 @@ impl World {
         }
         let _op = self.lock_op();
         let fresh = deserialize_pod_database(&pod.db_bytes)?;
-        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
+        let resources = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources
+            .clone();
         validate_pod_database(&fresh, &resources)?;
         self.install_pod(pod, fresh);
         Ok(())
@@ -441,12 +443,14 @@ impl World {
         let _op = self.lock_op();
         let pod = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            guard.snapshots.get(snapshot_id).cloned().ok_or_else(|| {
-                CoreError::NotFound {
+            guard
+                .snapshots
+                .get(snapshot_id)
+                .cloned()
+                .ok_or_else(|| CoreError::NotFound {
                     resource: "snapshot".to_string(),
                     id: snapshot_id.to_string(),
-                }
-            })?
+                })?
         };
         // Snapshots are generated from the live database, not uploaded by clients.
         let conn = deserialize_pod_database(&pod.db_bytes)?;
@@ -471,7 +475,12 @@ impl World {
         let _op = self.lock_op();
         let pod = self.export_pod_unlocked()?;
         let conn = deserialize_pod_database(&pod.db_bytes)?;
-        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
+        let resources = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources
+            .clone();
         let staged = Self {
             op_lock: Mutex::new(()),
             inner: Mutex::new(WorldInner {
@@ -500,13 +509,21 @@ impl World {
     }
 
     pub(crate) fn prepare_reset(&self, initial_time: Option<i64>) -> Result<Self, CoreError> {
-        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
+        let resources = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resources
+            .clone();
         Self::empty(resources, initial_time.unwrap_or(DEFAULT_INITIAL_TIME))
     }
 
     pub(crate) fn commit_reset(&self, replacement: Self) {
         let _op = self.lock_op();
-        let mut replacement = replacement.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut replacement = replacement
+            .inner
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         let mut live = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Keep snapshot IDs unique across resets, even though the snapshots are cleared.
         replacement.snapshot_seq = live.snapshot_seq;
@@ -620,11 +637,7 @@ fn init_schema(conn: &Connection, resources: &[ResourceSpec]) -> Result<(), Core
 }
 
 fn validate_ident(name: &str) -> Result<(), CoreError> {
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         return Err(CoreError::InvalidArgument(format!(
             "invalid SQL identifier: {name}"
         )));
@@ -933,12 +946,17 @@ mod tests {
         use serde_json::json;
 
         let (app, world) = control_app();
-        let (status, _) =
-            control_request(&app, "POST", "/_twin/clock/advance", json!({"seconds": i64::MAX}))
-                .await;
+        let (status, _) = control_request(
+            &app,
+            "POST",
+            "/_twin/clock/advance",
+            json!({"seconds": i64::MAX}),
+        )
+        .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(world.now(), DEFAULT_INITIAL_TIME);
-        let (health_status, health) = control_request(&app, "GET", "/_twin/health", Value::Null).await;
+        let (health_status, health) =
+            control_request(&app, "GET", "/_twin/health", Value::Null).await;
         assert_eq!(health_status, StatusCode::OK);
         assert_eq!(health["ok"], true);
     }
@@ -1019,13 +1037,17 @@ mod tests {
         let (_, mut pod) = control_request(&app, "GET", "/_twin/pod/export", Value::Null).await;
         pod["version"] = json!(999);
         assert_eq!(
-            control_request(&app, "POST", "/_twin/pod/import", pod.clone()).await.0,
+            control_request(&app, "POST", "/_twin/pod/import", pod.clone())
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
         pod["version"] = json!(1);
         pod["id_counter"] = json!(u64::MAX);
         assert_eq!(
-            control_request(&app, "POST", "/_twin/pod/import", pod).await.0,
+            control_request(&app, "POST", "/_twin/pod/import", pod)
+                .await
+                .0,
             StatusCode::BAD_REQUEST
         );
     }

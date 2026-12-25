@@ -9,7 +9,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -56,25 +56,28 @@ fn is_cross_site_browser_request(req: &Request) -> bool {
     ) {
         return true;
     }
-    let Some(origin) = req.headers().get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+    let Some(origin) = req
+        .headers()
+        .get(http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    else {
         return false;
     };
     let origin_authority = origin
         .strip_prefix("http://")
         .or_else(|| origin.strip_prefix("https://"))
         .map(|rest| rest.split('/').next().unwrap_or(rest));
-    let host = req.headers().get(http::header::HOST).and_then(|v| v.to_str().ok());
+    let host = req
+        .headers()
+        .get(http::header::HOST)
+        .and_then(|v| v.to_str().ok());
     match (origin_authority, host) {
         (Some(orig), Some(host)) => !orig.eq_ignore_ascii_case(host),
         _ => true,
     }
 }
 
-async fn require_admin(
-    State(state): State<ControlState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn require_admin(State(state): State<ControlState>, req: Request, next: Next) -> Response {
     if !matches!(*req.method(), http::Method::GET | http::Method::HEAD)
         && is_cross_site_browser_request(&req)
     {
@@ -123,13 +126,12 @@ struct ServiceQuery {
     service: Option<String>,
 }
 
-async fn get_state(
-    State(state): State<ControlState>,
-    Query(q): Query<ServiceQuery>,
-) -> Response {
+async fn get_state(State(state): State<ControlState>, Query(q): Query<ServiceQuery>) -> Response {
     let svc_name = match q.service.or_else(|| state.twin_order.first().cloned()) {
         Some(n) => n,
-        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "no services"}))).into_response(),
+        None => {
+            return (StatusCode::NOT_FOUND, Json(json!({"error": "no services"}))).into_response();
+        }
     };
     let Some(twin) = state.twins.get(&svc_name) else {
         return (
@@ -216,7 +218,7 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": format!("unknown service '{name}'")})),
             )
-            .into_response();
+                .into_response();
         };
         if let Some(fixture) = req.fixture {
             plan.push((twin, fixture));
@@ -230,6 +232,16 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
             )
                 .into_response();
         };
+        if plan
+            .iter()
+            .any(|(existing, _)| existing.name() == twin.name())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": format!("duplicate seed for service '{}'", entry.service)})),
+            )
+                .into_response();
+        }
         plan.push((twin, entry.fixture));
     }
     for (twin, fixture) in &plan {
@@ -238,7 +250,10 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
             let error = CoreError::InvalidArgument(format!(
                 "unknown fixture '{fixture}' for service '{name}'"
             ));
-            return (StatusCode::BAD_REQUEST, Json(json!({"error": error.to_string()})))
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": error.to_string()})),
+            )
                 .into_response();
         }
     }
@@ -247,7 +262,10 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
     let replacement = match state.world.prepare_reset(req.initial_time) {
         Ok(world) => world,
         Err(e) => {
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
                 .into_response();
         }
     };
@@ -258,7 +276,10 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
         match twin.seed_fixture(&replacement, fixture) {
             Ok(value) => value,
             Err(e) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": e.to_string()})),
+                )
                     .into_response();
             }
         }
@@ -270,7 +291,10 @@ async fn reset_world(State(state): State<ControlState>, body: axum::body::Bytes)
                     results.insert(twin.name().to_string(), value);
                 }
                 Err(e) => {
-                    return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"error": e.to_string()})),
+                    )
                         .into_response();
                 }
             }
@@ -299,7 +323,11 @@ async fn seed_world(State(state): State<ControlState>, Json(req): Json<SeedReq>)
             "seeded": seeded,
         }))
         .into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 
@@ -368,13 +396,14 @@ struct ClockReq {
     seconds: i64,
 }
 
-async fn advance_clock(
-    State(state): State<ControlState>,
-    Json(req): Json<ClockReq>,
-) -> Response {
+async fn advance_clock(State(state): State<ControlState>, Json(req): Json<ClockReq>) -> Response {
     match state.world.advance_clock(req.seconds) {
         Ok(clock) => Json(json!({"clock": clock})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
     }
 }
 

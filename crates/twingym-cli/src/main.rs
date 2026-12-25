@@ -4,10 +4,14 @@ use std::sync::Arc;
 use twin_github::GitHubTwin;
 use twin_linear::LinearTwin;
 use twin_stripe::StripeTwin;
-use twingym_core::{build_app_with_console, Twin, World};
+use twingym_core::{Twin, World, build_app_with_console};
 
 #[derive(Parser)]
-#[command(name = "twingym", version, about = "Open-source LocalStack for SaaS & Agent APIs")]
+#[command(
+    name = "twingym",
+    version,
+    about = "Open-source LocalStack for SaaS & Agent APIs"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

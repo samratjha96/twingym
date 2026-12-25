@@ -1,8 +1,8 @@
-use crate::control::{control_router, ControlState};
+use crate::control::{ControlState, control_router};
 use crate::twin::Twin;
 use crate::world::World;
-use axum::extract::Request;
 use axum::Router;
+use axum::extract::Request;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tower::ServiceExt;
