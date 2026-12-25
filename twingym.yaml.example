@@ -1,0 +1,51 @@
+# TwinGym deployment reference.
+#
+# This file documents a self-hosted team/CI deployment in one place. The
+# twingym CLI does not load it: each value below maps to the CLI flag,
+# environment variable or docker-compose.yml setting named in its comment.
+# Copy it to twingym.yaml in your repo to record how your team runs TwinGym.
+
+server:
+  bind: 0.0.0.0            # twingym serve --bind
+  port: 5110               # twingym serve --port; Docker image EXPOSE 5110
+  # Guards the control routes (reset, seed, chaos); clients send it as the
+  # X-TwinGym-Admin-Token header. Never commit the value;
+  # set it in the environment or your CI secret store.
+  admin_token: ${TWINGYM_ADMIN_TOKEN}   # env TWINGYM_ADMIN_TOKEN
+
+# Simulated vendor APIs. `twingym exec` intercepts HTTPS only for these hosts
+# and answers every other host with 502, so tests never reach real vendors.
+twins:
+  stripe:
+    hosts: [api.stripe.com]
+  github:
+    hosts: [api.github.com]
+  linear:
+    hosts: [api.linear.app]
+
+# How test jobs reach the shared twin. No code or URL changes are needed:
+#   twingym exec --twin-url http://twingym:5110 -- pytest
+# exec sets HTTPS_PROXY/HTTP_PROXY and SSL_CERT_FILE, REQUESTS_CA_BUNDLE,
+# NODE_EXTRA_CA_CERTS, CURL_CA_BUNDLE to an ephemeral CA, sets NODE_USE_ENV_PROXY=1
+# so Node's fetch/https use the proxy, and limits NO_PROXY to loopback.
+#
+# Boundary: this works only for clients that honor proxy environment variables
+# (curl, Python requests/httpx, Go net/http, Node via NODE_USE_ENV_PROXY). A client
+# that ignores them, or a subprocess that rewrites its environment, connects
+# directly and can reach the real vendor. Environment variables cannot guarantee
+# egress isolation; run CI jobs in a network without outbound access when that
+# guarantee matters.
+exec:
+  twin_url: http://twingym:5110   # twingym exec --twin-url
+
+# Coding agents talk to the same twin through MCP:
+#   twingym mcp --twin-url http://twingym:5110
+mcp:
+  twin_url: http://twingym:5110   # twingym mcp --twin-url
+
+# Optional sidecars, started with docker compose profiles.
+sidecars:
+  localstack:                     # docker compose --profile aws up
+    image: localstack/localstack:4
+    endpoint: http://localstack:4566
+    services: [s3, sqs, sns, dynamodb, lambda]
