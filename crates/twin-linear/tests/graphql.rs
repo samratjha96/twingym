@@ -1,16 +1,28 @@
+use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::ErrorKind, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, SemaphorePermit},
+    sync::{Semaphore, SemaphorePermit, mpsc},
     task::JoinHandle,
 };
 use twin_linear::LinearTwin;
-use twingym_core::{ChaosConfig, Twin, World, build_app};
+use twingym_core::{Twin, World, build_app};
 
 // The test count can exceed the worktree's reserved loopback port range.
 static LOOPBACK: Semaphore = Semaphore::const_new(1);
+
+async fn loopback_listener() -> TcpListener {
+    for port in 5150..=5159 {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(bound) => return bound,
+            Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("could not bind Linear test listener on port {port}: {error}"),
+        }
+    }
+    panic!("no available Linear test port in 5150-5159")
+}
 
 struct TestServer {
     world: Arc<World>,
@@ -29,18 +41,7 @@ impl TestServer {
         twin.seed_fixture(&world, "engineering_sprint").unwrap();
 
         let app = build_app(world.clone(), twins, None);
-        let mut listener = None;
-        for port in 5150..=5159 {
-            match TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(bound) => {
-                    listener = Some(bound);
-                    break;
-                }
-                Err(error) if error.kind() == ErrorKind::AddrInUse => continue,
-                Err(error) => panic!("could not bind Linear test server on port {port}: {error}"),
-            }
-        }
-        let listener = listener.expect("no available Linear test port in 5150-5159");
+        let listener = loopback_listener().await;
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
@@ -68,6 +69,21 @@ impl TestServer {
         let body = serde_json::from_str(&text)
             .unwrap_or_else(|error| panic!("expected JSON for HTTP {status}: {error}; {text}"));
         (status, body)
+    }
+
+    async fn control_post(&self, path: &str, payload: Value, expected: StatusCode) -> Value {
+        let base = self.url.trim_end_matches("/linear/graphql");
+        let response = self
+            .client
+            .post(format!("{base}/_twin/{path}"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, expected, "{body}");
+        body
     }
 
     async fn graphql(&self, query: &str, variables: Value) -> Value {
@@ -158,6 +174,7 @@ fn id(node: &Value) -> &str {
 const FIXTURE: &str = r#"
     query Fixture($key: String!) {
         viewer { id name }
+        users { nodes { id name email active admin displayName } }
         teams { nodes { id key } }
         engineering: team(id: $key) { id key }
         workflowStates { nodes { id name type team { id } } }
@@ -170,7 +187,8 @@ const FIXTURE: &str = r#"
 const ISSUE: &str = r#"
     query IssueById($id: String!) {
         issue(id: $id) {
-            id identifier title priority
+            id identifier title priority estimate dueDate
+            assignee { id name email }
             team { id key }
             state { id name type }
             labels { nodes { id name } }
@@ -206,12 +224,17 @@ async fn selects_named_operation_and_reads_fixture_with_bearer_auth() {
     let team = &fixture["engineering"];
     assert_eq!(team["key"], "ENG");
     assert_eq!(team, find_node(&fixture["teams"], "key", "ENG"));
-    assert!(!id(&fixture["viewer"]).is_empty());
-    assert!(
-        fixture["viewer"]["name"]
-            .as_str()
-            .is_some_and(|name| !name.is_empty())
+    let viewer = find_node(&fixture["users"], "email", "alex@example.com");
+    assert_eq!(
+        fixture["viewer"],
+        json!({"id": id(viewer), "name": "Alex Morgan"})
     );
+    assert_eq!(viewer["admin"], true);
+    assert_eq!(nodes(&fixture["users"]).len(), 3);
+    let maya = find_node(&fixture["users"], "email", "maya@example.com");
+    assert_eq!(maya["active"], true);
+    assert_eq!(maya["admin"], false);
+    assert_eq!(maya["displayName"], "maya");
 
     for (name, kind) in [
         ("Backlog", "backlog"),
@@ -242,6 +265,19 @@ async fn selects_named_operation_and_reads_fixture_with_bearer_auth() {
     assert_eq!(issue["project"], projects[0]);
     assert_eq!(issue["cycle"]["id"], id(&cycles[0]));
     assert_eq!(issue["cycle"]["isActive"], true);
+    assert_eq!(issue["assignee"]["id"], id(maya));
+    assert_eq!(issue["estimate"], 3);
+    assert_eq!(
+        issue["dueDate"],
+        chrono::DateTime::from_timestamp(server.world.now() + 4 * 86_400, 0)
+            .unwrap()
+            .date_naive()
+            .to_string()
+    );
+    let unassigned = server.issue(&json!("ENG-5")).await;
+    for field in ["assignee", "estimate", "dueDate"] {
+        assert_eq!(unassigned.get(field), Some(&Value::Null));
+    }
     let comments = nodes(&issue["comments"]);
     assert!(!comments.is_empty(), "{issue}");
     assert!(comments.iter().all(|comment| {
@@ -280,6 +316,151 @@ const ISSUE_PAGE: &str = r#"
         }
     }
 "#;
+
+#[tokio::test]
+async fn filters_issues_by_cycle_project_and_assignee() {
+    let server = TestServer::start().await;
+    let fixture = server.graphql(FIXTURE, json!({ "key": "ENG" })).await;
+    let cycle = id(&nodes(&fixture["cycles"])[0]);
+    let project = id(&nodes(&fixture["projects"])[0]);
+    let maya = id(find_node(&fixture["users"], "email", "maya@example.com"));
+    let in_cycle = &[
+        "ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-6", "ENG-7", "ENG-8", "ENG-9",
+    ][..];
+    let in_project = &[
+        "ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-5", "ENG-6", "ENG-7", "ENG-8", "ENG-9",
+    ][..];
+    let assigned_to_maya = &["ENG-1", "ENG-4", "ENG-6"][..];
+    for (filter, expected) in [
+        (json!({"cycle": {"id": {"eq": cycle}}}), in_cycle),
+        (json!({"cycle": {"name": {"eq": "Sprint 1"}}}), in_cycle),
+        (json!({"cycle": {"number": {"gte": 1, "lt": 2}}}), in_cycle),
+        (json!({"cycle": {"null": false}}), in_cycle),
+        (json!({"cycle": {"null": true}}), &["ENG-5", "ENG-10"][..]),
+        (json!({"project": {"id": {"eq": project}}}), in_project),
+        (
+            json!({"project": {"name": {"eq": "Release Readiness"}}}),
+            in_project,
+        ),
+        (json!({"project": {"null": false}}), in_project),
+        (json!({"project": {"null": true}}), &["ENG-10"][..]),
+        (json!({"assignee": {"id": {"eq": maya}}}), assigned_to_maya),
+        (
+            json!({"assignee": {"name": {"eq": "Maya Chen"}}}),
+            assigned_to_maya,
+        ),
+        (
+            json!({"assignee": {"email": {"eqIgnoreCase": "MAYA@EXAMPLE.COM"}}}),
+            assigned_to_maya,
+        ),
+        (
+            json!({"assignee": {"null": false}}),
+            &[
+                "ENG-1", "ENG-2", "ENG-3", "ENG-4", "ENG-6", "ENG-7", "ENG-9",
+            ][..],
+        ),
+        (
+            json!({"assignee": {"null": true}}),
+            &["ENG-5", "ENG-8", "ENG-10"][..],
+        ),
+        (
+            json!({"and": [{"project": {"null": false}}, {"or": [
+                {"assignee": {"email": {"eq": "maya@example.com"}}}, {"cycle": {"null": true}}
+            ]}]}),
+            &["ENG-1", "ENG-4", "ENG-5", "ENG-6"][..],
+        ),
+        (
+            json!({"assignee": {"null": true, "name": {"neq": "Maya Chen"}}}),
+            &[][..],
+        ),
+    ] {
+        let data = server
+            .graphql(ISSUE_PAGE, json!({"first": 20, "filter": filter}))
+            .await;
+        assert_eq!(
+            identifiers(&data["issues"]),
+            expected.iter().copied().collect(),
+            "{filter}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn introspection_exposes_linear_issue_fields_and_filters() {
+    let server = TestServer::start().await;
+    let data = server
+        .graphql(
+            r#"{
+        queryType: __type(name:"Query") { fields { name type { name ofType { name } } } }
+        issue: __type(name:"Issue") { fields { name type { name } } }
+        create: __type(name:"IssueCreateInput") { inputFields { name type { name } } }
+        update: __type(name:"IssueUpdateInput") { inputFields { name type { name } } }
+        filter: __type(name:"IssueFilter") { inputFields { name type { name } } }
+        cycle: __type(name:"NullableCycleFilter") { inputFields { name type { name } } }
+        project: __type(name:"NullableProjectFilter") { inputFields { name type { name } } }
+        assignee: __type(name:"NullableUserFilter") { inputFields { name type { name } } }
+    }"#,
+            json!({}),
+        )
+        .await;
+    let assert_fields = |alias: &str, field_kind: &str, expected: &[(&str, &str)]| {
+        let fields = data[alias][field_kind].as_array().unwrap();
+        for (name, field_type) in expected {
+            let field = fields.iter().find(|field| field["name"] == *name).unwrap();
+            let actual = field["type"]["name"]
+                .as_str()
+                .or_else(|| field["type"]["ofType"]["name"].as_str());
+            assert_eq!(actual, Some(*field_type), "{alias}.{name}");
+        }
+    };
+    assert_fields(
+        "queryType",
+        "fields",
+        &[("viewer", "User"), ("users", "UserConnection")],
+    );
+    assert_fields(
+        "issue",
+        "fields",
+        &[
+            ("assignee", "User"),
+            ("estimate", "Int"),
+            ("dueDate", "String"),
+        ],
+    );
+    for alias in ["create", "update"] {
+        assert_fields(
+            alias,
+            "inputFields",
+            &[
+                ("assigneeId", "String"),
+                ("estimate", "Int"),
+                ("dueDate", "String"),
+            ],
+        );
+    }
+    assert_fields(
+        "filter",
+        "inputFields",
+        &[
+            ("cycle", "NullableCycleFilter"),
+            ("project", "NullableProjectFilter"),
+            ("assignee", "NullableUserFilter"),
+        ],
+    );
+    for alias in ["cycle", "project", "assignee"] {
+        assert_fields(
+            alias,
+            "inputFields",
+            &[
+                ("id", "StringComparator"),
+                ("name", "StringComparator"),
+                ("null", "Boolean"),
+            ],
+        );
+    }
+    assert_fields("cycle", "inputFields", &[("number", "NumberComparator")]);
+    assert_fields("assignee", "inputFields", &[("email", "StringComparator")]);
+}
 
 #[tokio::test]
 async fn paginates_and_filters_issues() {
@@ -873,6 +1054,147 @@ async fn bounds_composed_depth_across_fragments_and_inline_wrappers() {
 }
 
 #[tokio::test]
+async fn delivers_issue_and_comment_webhooks_with_committed_issue_fields() {
+    let server = TestServer::start().await;
+    let fixture = server.graphql(FIXTURE, json!({ "key": "ENG" })).await;
+    let maya = id(find_node(&fixture["users"], "email", "maya@example.com"));
+    let jordan = id(find_node(&fixture["users"], "email", "jordan@example.com"));
+    let listener = loopback_listener().await;
+    let callback_url = format!("http://{}/", listener.local_addr().unwrap());
+    let (tx, mut deliveries) = mpsc::unbounded_channel();
+    let callback = Router::new()
+        .route(
+            "/",
+            post(
+                |State(tx): State<mpsc::UnboundedSender<(HeaderMap, Value)>>,
+                 headers: HeaderMap,
+                 Json(body): Json<Value>| async move {
+                    tx.send((headers, body)).unwrap();
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .with_state(tx);
+    let receiver = tokio::spawn(async move { axum::serve(listener, callback).await.unwrap() });
+    server.control_post("webhooks", json!({
+        "service": "linear", "url": callback_url, "events": ["Issue", "Comment"], "secret": "test-secret",
+    }), StatusCode::CREATED).await;
+
+    let team = id(&fixture["engineering"]);
+    let update = r#"mutation($id:String!,$input:IssueUpdateInput!) {
+        issueUpdate(id:$id,input:$input) { success issue { id assignee { id } estimate dueDate } }
+    }"#;
+    let comment = r#"mutation($input:CommentCreateInput!) {
+        commentCreate(input:$input) { success comment { id body createdAt } }
+    }"#;
+    let created = server.create_issue(json!({
+        "teamId": team, "title": "Queue follow-up", "assigneeId": maya, "estimate": 5, "dueDate": "2027-01-15",
+    })).await;
+    let issue_id = id(&created);
+    let created_issue = server.issue(&created["id"]).await;
+    assert_eq!(created_issue["assignee"]["id"], maya);
+    assert_eq!(created_issue["estimate"], 5);
+    assert_eq!(created_issue["dueDate"], "2027-01-15");
+
+    let changed = server
+        .graphql(
+            update,
+            json!({
+                "id": issue_id, "input": {"title": "Queue retry follow-up", "assigneeId": jordan, "estimate": 8},
+            }),
+        )
+        .await;
+    let changed = &changed["issueUpdate"]["issue"];
+    assert_eq!(changed["assignee"]["id"], jordan);
+    assert_eq!(changed["estimate"], 8);
+    assert_eq!(changed["dueDate"], "2027-01-15");
+    server
+        .control_post(
+            "chaos",
+            json!({"service": "linear", "fail_after_commit_once": {"POST /graphql": 1}}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_error(server.post(Some("fixture-key"), json!({
+        "query": update, "variables": {
+            "id": issue_id, "input": {"assigneeId": null, "estimate": null, "dueDate": null},
+        },
+    })).await, StatusCode::BAD_GATEWAY, Some("BAD_GATEWAY"));
+    let cleared = server.issue(&created["id"]).await;
+    for field in ["assignee", "estimate", "dueDate"] {
+        assert_eq!(cleared.get(field), Some(&Value::Null));
+    }
+
+    assert_error(server.post(Some("fixture-key"), json!({
+        "query": update, "variables": {"id": issue_id, "input": {"assigneeId": "missing"}},
+    })).await, StatusCode::OK, Some("NOT_FOUND"));
+    assert_error(server.post(Some("fixture-key"), json!({
+        "query": update, "variables": {"id": issue_id, "input": {"dueDate": "2027-02-30"}},
+    })).await, StatusCode::OK, Some("BAD_USER_INPUT"));
+    let commented = server.graphql(comment, json!({
+        "input": {"issueId": created["identifier"], "body": "Reproduced in the import worker"},
+    })).await;
+    let comment = &commented["commentCreate"]["comment"];
+    let issue_url = format!(
+        "https://linear.app/twingym/issue/{}",
+        created["identifier"].as_str().unwrap()
+    );
+    let comment_url = format!("{issue_url}#comment-{}", id(comment));
+    let queued = server.world.webhook_deliveries(Some("linear")).unwrap();
+    assert_eq!(queued.len(), 4);
+    for (delivery, (kind, action, url, entity_id)) in queued.iter().zip([
+        ("Issue", "create", issue_url.as_str(), issue_id),
+        ("Issue", "update", issue_url.as_str(), issue_id),
+        ("Issue", "update", issue_url.as_str(), issue_id),
+        ("Comment", "create", comment_url.as_str(), id(comment)),
+    ]) {
+        assert_eq!(delivery.event_type, kind);
+        assert_eq!(delivery.payload["type"], kind);
+        assert_eq!(delivery.payload["action"], action);
+        assert_eq!(delivery.payload["url"], url);
+        assert_eq!(delivery.payload["createdAt"], comment["createdAt"]);
+        assert_eq!(delivery.payload["data"]["id"], entity_id);
+        assert_eq!(delivery.payload["data"]["url"], url);
+    }
+    let issue_data = &queued[0].payload["data"];
+    assert_eq!(issue_data["identifier"], created["identifier"]);
+    assert_eq!(issue_data["teamId"], team);
+    assert_eq!(issue_data["assigneeId"], maya);
+    assert_eq!(issue_data["estimate"], 5);
+    assert_eq!(issue_data["dueDate"], "2027-01-15");
+    assert_eq!(queued[1].payload["data"]["title"], "Queue retry follow-up");
+    assert_eq!(queued[1].payload["data"]["assigneeId"], jordan);
+    assert_eq!(
+        queued[2].payload["data"].get("assigneeId"),
+        Some(&Value::Null)
+    );
+    let comment_data = &queued[3].payload["data"];
+    assert_eq!(comment_data["issueId"], issue_id);
+    assert_eq!(comment_data["userId"], fixture["viewer"]["id"]);
+    assert_eq!(comment_data["body"], comment["body"]);
+
+    let mut received = Vec::new();
+    for _ in 0..queued.len() {
+        let (headers, body) = tokio::time::timeout(Duration::from_secs(5), deliveries.recv())
+            .await
+            .expect("webhook did not reach the loopback receiver")
+            .unwrap();
+        assert_eq!(headers["x-twingym-service"], "linear");
+        assert_eq!(headers["x-twingym-event"], body["type"].as_str().unwrap());
+        assert!(headers.contains_key("linear-signature"));
+        received.push(body);
+    }
+    for delivery in queued {
+        let index = received
+            .iter()
+            .position(|body| *body == delivery.payload)
+            .expect("the queued webhook payload was not received");
+        received.swap_remove(index);
+    }
+    receiver.abort();
+}
+
+#[tokio::test]
 async fn rate_limit_prevents_writes_and_post_commit_fault_preserves_them() {
     let server = TestServer::start().await;
     let fixture = server.graphql(FIXTURE, json!({ "key": "ENG" })).await;
@@ -881,25 +1203,46 @@ async fn rate_limit_prevents_writes_and_post_commit_fault_preserves_them() {
     let input = json!({ "teamId": team, "stateId": todo, "title": "Persist through chaos" });
     let payload = json!({ "query": ISSUE_CREATE, "variables": { "input": input } });
 
-    server.world.set_chaos(
-        "linear",
-        ChaosConfig {
-            rate_limit_prob: 1.0,
-            ..ChaosConfig::default()
-        },
-    );
+    server
+        .control_post(
+            "chaos",
+            json!({"service": "linear", "rate_limit_prob": 1.0}),
+            StatusCode::OK,
+        )
+        .await;
     assert_error(
         server.post(Some("fixture-key"), payload.clone()).await,
         StatusCode::TOO_MANY_REQUESTS,
         Some("RATE_LIMITED"),
     );
 
-    server.world.set_chaos(
-        "linear",
-        ChaosConfig {
-            fail_after_commit_once: [("issueCreate".to_owned(), 1)].into(),
-            ..ChaosConfig::default()
-        },
+    let invalid = server
+        .control_post(
+            "chaos",
+            json!({"service": "linear", "fail_after_commit_once": {"issueCreate": 1}}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    assert_eq!(invalid["valid_operations"], json!(["POST /graphql"]));
+    server
+        .control_post(
+            "chaos",
+            json!({"service": "linear", "fail_after_commit_once": {"POST /graphql": 1}}),
+            StatusCode::OK,
+        )
+        .await;
+    assert_error(
+        server
+            .post(
+                Some("fixture-key"),
+                json!({
+                    "query": ISSUE_CREATE,
+                    "variables": { "input": { "teamId": team, "title": " " } },
+                }),
+            )
+            .await,
+        StatusCode::OK,
+        Some("BAD_USER_INPUT"),
     );
     let before = server.graphql(ISSUE_PAGE, json!({ "first": 20 })).await;
     assert_eq!(nodes(&before["issues"]).len(), 10);
@@ -923,6 +1266,25 @@ async fn rate_limit_prevents_writes_and_post_commit_fault_preserves_them() {
     assert_eq!(next["identifier"], "ENG-13");
     let after = server.graphql(ISSUE_PAGE, json!({ "first": 20 })).await;
     assert_eq!(nodes(&after["issues"]).len(), 13);
+
+    server
+        .control_post(
+            "chaos",
+            json!({"service": "linear", "fail_after_commit": {"POST /graphql": 1.0}}),
+            StatusCode::OK,
+        )
+        .await;
+    for identifier in ["ENG-14", "ENG-15"] {
+        assert_error(
+            server.post(Some("fixture-key"), payload.clone()).await,
+            StatusCode::BAD_GATEWAY,
+            Some("BAD_GATEWAY"),
+        );
+        assert_eq!(
+            server.issue(&json!(identifier)).await["title"],
+            input["title"]
+        );
+    }
 }
 
 #[tokio::test]

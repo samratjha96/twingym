@@ -1,6 +1,6 @@
 use reqwest::{Client, Method, Response, Url, header};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, io::ErrorKind, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, task::JoinHandle};
 use twin_github::GitHubTwin;
 use twingym_core::{Twin, World, build_app};
@@ -23,19 +23,7 @@ struct Server {
 
 impl Server {
     async fn start() -> Self {
-        let mut listener = None;
-        for port in 5140..=5149 {
-            match TcpListener::bind(("127.0.0.1", port)).await {
-                Ok(bound) => {
-                    listener = Some(bound);
-                    break;
-                }
-                Err(err) if err.kind() == ErrorKind::AddrInUse => continue,
-                Err(err) => panic!("could not bind loopback port {port}: {err}"),
-            }
-        }
-        // Keep the bound socket through startup so parallel tests cannot race for it.
-        let listener = listener.expect("no available loopback port in 5140..=5149");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let twins: Vec<Arc<dyn Twin>> = vec![Arc::new(GitHubTwin)];
         let world = Arc::new(World::new(&twins).unwrap());
@@ -523,6 +511,30 @@ async fn github_auth_headers_and_host_routing() {
         assert_eq!(docs.scheme(), "https");
         assert_eq!(docs.host_str(), Some("docs.github.com"));
     }
+    for (path, host) in [("/github/user", None), ("/user", Some("api.github.com"))] {
+        for (auth, expected) in [
+            (Some(BEARER), 200),
+            (Some(TOKEN), 200),
+            (None, 401),
+            (Some("Bearer"), 401),
+        ] {
+            let mut req = server.client.get(format!("{}{path}", server.origin));
+            if let Some(host) = host {
+                req = req.header(header::HOST, host);
+            }
+            if let Some(auth) = auth {
+                req = req.header(header::AUTHORIZATION, auth);
+            }
+            let profile = expect_json(req.send().await.unwrap(), expected).await;
+            if expected == 200 {
+                assert_eq!(profile["login"], "octocat");
+                assert_eq!(profile["id"], 583231);
+                assert_eq!(profile["name"], "The Octocat");
+            } else {
+                assert_eq!(profile["message"], "Requires authentication");
+            }
+        }
+    }
     // The same name must still be available after the denied writes.
     let created = server
         .request(
@@ -640,7 +652,7 @@ async fn github_chaos_distinguishes_rejection_from_committed_failure() {
     server
         .control(
             "/chaos",
-            json!({"service": "github", "fail_after_commit_once": {"create_issue": 1}}),
+            json!({"service": "github", "fail_after_commit_once": {"POST /repos/{owner}/{repo}/issues": 1}}),
         )
         .await;
     assert_eq!(server.get(ISSUES).await, json!([]));
@@ -677,7 +689,7 @@ async fn retry_after_committed_pull_failure_does_not_duplicate_it() {
     server
         .control(
             "/chaos",
-            json!({"service": "github", "fail_after_commit_once": {"create_pull": 1}}),
+            json!({"service": "github", "fail_after_commit_once": {"POST /repos/{owner}/{repo}/pulls": 1}}),
         )
         .await;
     let body = json!({"title": "Fix", "head": "fix-x", "base": "main"});
@@ -713,6 +725,376 @@ async fn retry_after_committed_pull_failure_does_not_duplicate_it() {
         .await;
     let replacement = server.write(Method::POST, PULLS, body, 201).await;
     assert_eq!(replacement["number"], 3);
+}
+
+#[tokio::test]
+async fn github_search_and_assignee_filters() {
+    let server = Server::start().await;
+    server.seed().await;
+    server.create_repo("other").await;
+    server
+        .create_issue("/repos/octocat/other/issues", "CLI exits elsewhere")
+        .await;
+    let assigned = server.write(Method::POST, ISSUES, json!({
+        "title": "Check status reports", "body": "Reports from nightly jobs", "labels": ["help wanted"],
+        "assignee": "ignored", "assignees": ["Octocat", "hubot", "HUBOT"]
+    }), 201).await;
+    assert_eq!(assigned["assignee"]["login"], "Octocat");
+    assert_eq!(items(&assigned["assignees"]).len(), 2);
+    let n = assigned["number"].as_u64().unwrap();
+    for login in ["*", "hubot", "OCTOCAT"] {
+        assert_eq!(
+            numbers(&server.get(&format!("{ISSUES}?assignee={login}")).await),
+            BTreeSet::from([n])
+        );
+    }
+    let unassigned = numbers(&server.get(&format!("{ISSUES}?assignee=none")).await);
+    assert!(unassigned.contains(&1) && !unassigned.contains(&n));
+    assert_eq!(
+        server.get(&format!("{ISSUES}?assignee=unknown")).await,
+        json!([])
+    );
+
+    for (query, expected) in [
+        (
+            "repo:OCTOCAT/TWINGYM-DEMO is:issue is:open label:\"help wanted\" assignee:HUBOT \"nightly jobs\"",
+            &[n][..],
+        ),
+        (
+            "repo:octocat/twingym-demo is:issue is:closed label:bug quickstart",
+            &[4][..],
+        ),
+        (
+            "repo:octocat/twingym-demo is:pr is:open machine-readable",
+            &[8][..],
+        ),
+        (
+            "repo:octocat/twingym-demo is:issue machine-readable",
+            &[][..],
+        ),
+        ("repo:octocat/twingym-demo CLI exits", &[1][..]),
+    ] {
+        let path = format!(
+            "/search/issues?{}",
+            Url::parse("http://localhost/")
+                .unwrap()
+                .query_pairs_mut()
+                .append_pair("q", query)
+                .finish()
+                .query()
+                .unwrap()
+        );
+        let result = server.get(&path).await;
+        assert_eq!(result["total_count"], expected.len(), "{query}");
+        assert_eq!(result["incomplete_results"], false, "{query}");
+        assert_eq!(
+            numbers(&result["items"]),
+            expected.iter().copied().collect(),
+            "{query}"
+        );
+        if expected == [8] {
+            assert_eq!(
+                result["items"][0]["pull_request"]["url"],
+                format!("{API}{PULLS}/8")
+            );
+        }
+    }
+    let page = server
+        .get("/search/issues?q=repo:octocat/twingym-demo&per_page=1&page=2")
+        .await;
+    assert_eq!(page["total_count"], 9);
+    assert_eq!(numbers(&page["items"]), BTreeSet::from([8]));
+    expect_json(
+        server
+            .request(Method::GET, "/github/search/issues", None, None)
+            .await,
+        422,
+    )
+    .await;
+
+    let issue_path = format!("{ISSUES}/{n}");
+    let single = server
+        .write(
+            Method::PATCH,
+            &issue_path,
+            json!({"assignee": "someone"}),
+            200,
+        )
+        .await;
+    assert_eq!(single["assignee"]["login"], "someone");
+    assert_eq!(single["assignees"], json!([single["assignee"]]));
+    assert_eq!(
+        server.get(&format!("{ISSUES}?assignee=hubot")).await,
+        json!([])
+    );
+    let cleared = server
+        .write(Method::PATCH, &issue_path, json!({"assignees": []}), 200)
+        .await;
+    assert!(cleared["assignee"].is_null());
+    assert!(numbers(&server.get(&format!("{ISSUES}?assignee=none")).await).contains(&n));
+    let created = server
+        .write(
+            Method::POST,
+            ISSUES,
+            json!({"title": "One owner", "assignee": "hubot"}),
+            201,
+        )
+        .await;
+    assert_eq!(created["assignees"][0]["login"], "hubot");
+    let cleared = server
+        .write(
+            Method::PATCH,
+            &format!("{ISSUES}/{}", created["number"]),
+            json!({"assignee": null}),
+            200,
+        )
+        .await;
+    assert!(cleared["assignee"].is_null());
+    assert_eq!(cleared["assignees"], json!([]));
+}
+
+#[tokio::test]
+async fn github_branches_files_and_merge_status_follow_pull_state() {
+    let server = Server::start().await;
+    server.seed().await;
+    let branches = format!("{REPO}/branches");
+    let list = server.get(&branches).await;
+    assert_eq!(
+        items(&list)
+            .iter()
+            .map(|b| b["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["feature/json-status", "fix/config-directory", "main"]
+    );
+    let pull = server.get(&format!("{PULLS}/7")).await;
+    let main = server.get(&format!("{branches}/main")).await;
+    assert_eq!(main["commit"]["sha"], pull["base"]["sha"]);
+    let seeded = server
+        .get(&format!("{branches}/fix%2Fconfig-directory"))
+        .await;
+    assert_eq!(seeded["commit"]["sha"], pull["head"]["sha"]);
+
+    let new = server
+        .write(
+            Method::POST,
+            PULLS,
+            json!({"title": "New pull", "head": "feature/new", "base": "main"}),
+            201,
+        )
+        .await;
+    let n = new["number"].as_u64().unwrap();
+    let current = server.get(&format!("{branches}/feature%2Fnew")).await;
+    assert_eq!(current["commit"]["sha"], new["head"]["sha"]);
+    assert_eq!(items(&server.get(&branches).await).len(), 4);
+
+    for (number, head) in [(7, &pull["head"]["sha"]), (n, &new["head"]["sha"])] {
+        let path = format!("{PULLS}/{number}/files");
+        let files = server.get(&path).await;
+        assert_eq!(items(&files).len(), 1);
+        let file = &files[0];
+        assert_synthetic_sha(file["sha"].as_str().unwrap());
+        assert_eq!(file["filename"], format!("changes/pr-{number}.md"));
+        assert_eq!(file["status"], "added");
+        assert_eq!(file["additions"], 1);
+        assert_eq!(file["deletions"], 0);
+        assert_eq!(file["changes"], 1);
+        assert!(
+            file["patch"]
+                .as_str()
+                .unwrap()
+                .contains(head.as_str().unwrap())
+        );
+        assert_eq!(server.get(&format!("{path}?page=2")).await, json!([]));
+    }
+    let merge = format!("{PULLS}/{n}/merge");
+    for path in [
+        format!("{branches}/missing"),
+        format!("{PULLS}/42/files"),
+        format!("{PULLS}/42/merge"),
+        merge.clone(),
+    ] {
+        expect_json(
+            server
+                .request(Method::GET, &format!("/github{path}"), None, None)
+                .await,
+            404,
+        )
+        .await;
+    }
+    server.write(Method::PUT, &merge, json!({}), 200).await;
+    let status = server
+        .request(Method::GET, &format!("/github{merge}"), None, None)
+        .await;
+    assert_eq!(status.status(), 204);
+    assert!(status.bytes().await.unwrap().is_empty());
+    assert_eq!(
+        server.get(&format!("{branches}/feature%2Fnew")).await,
+        current
+    );
+}
+
+#[tokio::test]
+async fn github_webhooks_deliver_committed_mutations_even_when_chaos_hides_the_response() {
+    use axum::{Json, Router, http::HeaderMap, routing::post};
+    let server = Server::start().await;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let callback_addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/events",
+        post(
+            move |headers: HeaderMap, Json(payload): Json<Value>| async move {
+                tx.send((
+                    headers["x-github-event"].to_str().unwrap().to_owned(),
+                    payload,
+                ))
+                .unwrap();
+                axum::http::StatusCode::NO_CONTENT
+            },
+        ),
+    );
+    let callback = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    expect_json(
+        server
+            .request(
+                Method::POST,
+                "/_twin/webhooks",
+                None,
+                Some(json!({
+                    "service": "github", "url": format!("http://{callback_addr}/events"),
+                    "events": ["issues", "issue_comment", "pull_request", "pull_request_review"]
+                })),
+            )
+            .await,
+        201,
+    )
+    .await;
+    server
+        .control(
+            "/seed",
+            json!({"service": "github", "fixture": "triage_repo"}),
+        )
+        .await;
+
+    server
+        .control(
+            "/chaos",
+            json!({"service": "github",
+                "fail_after_commit": {"POST /repos/{owner}/{repo}/issues/{number}/comments": 1.0},
+                "fail_after_commit_once": {"PUT /repos/{owner}/{repo}/pulls/{number}/merge": 1}
+            }),
+        )
+        .await;
+    let issue = server.create_issue(ISSUES, "Webhook issue").await;
+    let i = issue["number"].as_u64().unwrap();
+    server
+        .write(
+            Method::PATCH,
+            &format!("{ISSUES}/{i}"),
+            json!({"title": "Edited issue"}),
+            200,
+        )
+        .await;
+    server
+        .write(
+            Method::PATCH,
+            &format!("{ISSUES}/{i}"),
+            json!({"state": "closed"}),
+            200,
+        )
+        .await;
+    for body in ["First", "Second"] {
+        server
+            .write(
+                Method::POST,
+                &format!("{ISSUES}/{i}/comments"),
+                json!({"body": body}),
+                502,
+            )
+            .await;
+    }
+    assert_eq!(
+        items(&server.get(&format!("{ISSUES}/{i}/comments")).await).len(),
+        2
+    );
+    let pull = server
+        .write(
+            Method::POST,
+            PULLS,
+            json!({"title": "Webhook pull", "head": "webhooks", "base": "main"}),
+            201,
+        )
+        .await;
+    let path = format!("{PULLS}/{}", pull["number"]);
+    let review = server
+        .write(
+            Method::POST,
+            &format!("{path}/reviews"),
+            json!({"event": "APPROVE"}),
+            200,
+        )
+        .await;
+    server
+        .write(Method::PUT, &format!("{path}/merge"), json!({}), 502)
+        .await;
+    assert_eq!(
+        server
+            .request(Method::GET, &format!("/github{path}/merge"), None, None)
+            .await
+            .status(),
+        204
+    );
+    server
+        .write(Method::PUT, &format!("{path}/merge"), json!({}), 405)
+        .await;
+    server
+        .write(Method::PUT, &format!("{PULLS}/7/merge"), json!({}), 200)
+        .await;
+
+    let expected = [
+        ("issues", "opened"),
+        ("issues", "edited"),
+        ("issues", "closed"),
+        ("issue_comment", "created"),
+        ("issue_comment", "created"),
+        ("pull_request", "opened"),
+        ("pull_request_review", "submitted"),
+        ("pull_request", "closed"),
+        ("pull_request", "closed"),
+    ];
+    let outbox = server.world.webhook_deliveries(Some("github")).unwrap();
+    assert_eq!(outbox.len(), expected.len());
+    let mut received = Vec::new();
+    for _ in &expected {
+        received.push(
+            tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    for (delivery, (event, action)) in outbox.iter().zip(expected) {
+        assert_eq!(delivery.event_type, event);
+        assert_eq!(delivery.payload["action"], action);
+        assert_eq!(
+            delivery.payload["repository"]["full_name"],
+            "octocat/twingym-demo"
+        );
+        assert_eq!(delivery.payload["sender"]["login"], "octocat");
+        assert!(received.contains(&(event.to_owned(), delivery.payload.clone())));
+    }
+    assert_eq!(outbox[0].payload["issue"], issue);
+    assert_eq!(
+        outbox[1].payload["changes"]["title"]["from"],
+        "Webhook issue"
+    );
+    assert_eq!(outbox[2].payload["issue"]["state"], "closed");
+    assert_eq!(outbox[3].payload["comment"]["body"], "First");
+    assert_eq!(outbox[4].payload["issue"]["comments"], 2);
+    assert_eq!(outbox[5].payload["pull_request"], pull);
+    assert_eq!(outbox[6].payload["review"], review);
+    assert_eq!(outbox[7].payload["pull_request"]["merged"], true);
+    callback.abort();
 }
 
 fn assert_synthetic_sha(sha: &str) {

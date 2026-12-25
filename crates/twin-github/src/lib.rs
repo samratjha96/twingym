@@ -1,3 +1,4 @@
+mod branches;
 mod checks;
 mod fixture;
 mod http_api;
@@ -73,6 +74,11 @@ impl Twin for GitHubTwin {
                     .into(),
             },
         ]
+    }
+
+    fn chaos_operations(&self) -> Vec<&'static str> {
+        use http_api::*;
+        vec![CREATE_ISSUE, CREATE_COMMENT, CREATE_PULL, MERGE_PULL]
     }
 
     fn fixtures(&self) -> Vec<&'static str> {

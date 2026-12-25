@@ -207,6 +207,64 @@ struct IssueLabelCollectionFilter {
     every: Option<IssueLabelFilter>,
 }
 
+fn matches_optional(filter: &Option<StringComparator>, value: Option<&str>) -> bool {
+    filter
+        .as_ref()
+        .is_none_or(|filter| value.is_some_and(|value| filter.matches(value)))
+}
+
+#[derive(InputObject)]
+struct NullableCycleFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+    number: Option<NumberComparator>,
+    null: Option<bool>,
+}
+
+impl NullableCycleFilter {
+    fn matches(&self, cycle: Option<&Cycle>) -> bool {
+        self.null.is_none_or(|null| null == cycle.is_none())
+            && matches_optional(&self.id, cycle.map(|cycle| cycle.id.as_str()))
+            && matches_optional(&self.name, cycle.and_then(|cycle| cycle.name.as_deref()))
+            && self
+                .number
+                .as_ref()
+                .is_none_or(|filter| cycle.is_some_and(|cycle| filter.matches(cycle.number.into())))
+    }
+}
+
+#[derive(InputObject)]
+struct NullableProjectFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+    null: Option<bool>,
+}
+
+impl NullableProjectFilter {
+    fn matches(&self, project: Option<&Project>) -> bool {
+        self.null.is_none_or(|null| null == project.is_none())
+            && matches_optional(&self.id, project.map(|project| project.id.as_str()))
+            && matches_optional(&self.name, project.map(|project| project.name.as_str()))
+    }
+}
+
+#[derive(InputObject)]
+struct NullableUserFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+    email: Option<StringComparator>,
+    null: Option<bool>,
+}
+
+impl NullableUserFilter {
+    fn matches(&self, user: Option<&User>) -> bool {
+        self.null.is_none_or(|null| null == user.is_none())
+            && matches_optional(&self.id, user.map(|user| user.id.as_str()))
+            && matches_optional(&self.name, user.map(|user| user.name.as_str()))
+            && matches_optional(&self.email, user.map(|user| user.email.as_str()))
+    }
+}
+
 #[derive(InputObject)]
 pub(crate) struct IssueFilter {
     id: Option<StringComparator>,
@@ -216,6 +274,9 @@ pub(crate) struct IssueFilter {
     state: Option<WorkflowStateFilter>,
     priority: Option<NumberComparator>,
     labels: Option<IssueLabelCollectionFilter>,
+    cycle: Option<NullableCycleFilter>,
+    project: Option<NullableProjectFilter>,
+    assignee: Option<NullableUserFilter>,
     and: Option<Vec<IssueFilter>>,
     or: Option<Vec<IssueFilter>>,
 }
@@ -225,6 +286,9 @@ struct FilterData {
     teams: HashMap<String, Team>,
     states: HashMap<String, WorkflowState>,
     labels: HashMap<String, IssueLabel>,
+    cycles: HashMap<String, Cycle>,
+    projects: HashMap<String, Project>,
+    users: HashMap<String, User>,
 }
 
 impl IssueFilter {
@@ -261,6 +325,20 @@ impl IssueFilter {
                         .as_ref()
                         .is_none_or(|sub| labels.all(|label| sub.matches(label)))
             })
+            && self.cycle.as_ref().is_none_or(|filter| {
+                filter.matches(issue.cycle_id.as_ref().and_then(|id| data.cycles.get(id)))
+            })
+            && self.project.as_ref().is_none_or(|filter| {
+                filter.matches(
+                    issue
+                        .project_id
+                        .as_ref()
+                        .and_then(|id| data.projects.get(id)),
+                )
+            })
+            && self.assignee.as_ref().is_none_or(|filter| {
+                filter.matches(issue.assignee_id.as_ref().and_then(|id| data.users.get(id)))
+            })
             && self
                 .and
                 .as_ref()
@@ -272,11 +350,15 @@ impl IssueFilter {
     }
 }
 
-fn teams(world: &twingym_core::World) -> Result<HashMap<String, Team>> {
-    Ok(list::<Team>(world, TEAMS)
+fn by_id<T: serde::de::DeserializeOwned>(
+    world: &twingym_core::World,
+    table: &str,
+    key: impl Fn(&T) -> &String,
+) -> Result<HashMap<String, T>> {
+    Ok(list::<T>(world, table)
         .map_err(storage_error)?
         .into_iter()
-        .map(|node| (node.id.clone(), node))
+        .map(|node| (key(&node).clone(), node))
         .collect())
 }
 
@@ -285,8 +367,29 @@ pub(crate) struct Query;
 #[allow(clippy::too_many_arguments)]
 #[Object]
 impl Query {
-    async fn viewer(&self) -> User {
-        viewer()
+    async fn viewer(&self, ctx: &Context<'_>) -> Result<User> {
+        viewer(world(ctx))
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn users(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+    ) -> Result<Connection<String, User>> {
+        let order = order_by.unwrap_or_default();
+        page(
+            list::<User>(world(ctx), USERS).map_err(storage_error)?,
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
     }
 
     async fn team(&self, ctx: &Context<'_>, id: String) -> Result<Team> {
@@ -331,7 +434,7 @@ impl Query {
     ) -> Result<Connection<String, WorkflowState>> {
         let world = world(ctx);
         let teams = if filter.as_ref().is_some_and(|filter| filter.team.is_some()) {
-            teams(world)?
+            by_id(world, TEAMS, |node: &Team| &node.id)?
         } else {
             HashMap::new()
         };
@@ -436,17 +539,12 @@ impl Query {
         let world = world(ctx);
         let data = if filter.is_some() {
             FilterData {
-                teams: teams(world)?,
-                states: list::<WorkflowState>(world, STATES)
-                    .map_err(storage_error)?
-                    .into_iter()
-                    .map(|node| (node.id.clone(), node))
-                    .collect(),
-                labels: list::<IssueLabel>(world, LABELS)
-                    .map_err(storage_error)?
-                    .into_iter()
-                    .map(|node| (node.id.clone(), node))
-                    .collect(),
+                teams: by_id(world, TEAMS, |node: &Team| &node.id)?,
+                states: by_id(world, STATES, |node: &WorkflowState| &node.id)?,
+                labels: by_id(world, LABELS, |node: &IssueLabel| &node.id)?,
+                cycles: by_id(world, CYCLES, |node: &Cycle| &node.id)?,
+                projects: by_id(world, PROJECTS, |node: &Project| &node.id)?,
+                users: by_id(world, USERS, |node: &User| &node.id)?,
             }
         } else {
             FilterData::default()

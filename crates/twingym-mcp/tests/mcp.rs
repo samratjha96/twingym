@@ -179,6 +179,9 @@ async fn tools_list_exposes_every_tool_with_schema() {
             "export_pod",
             "import_pod",
             "state_diff",
+            "register_webhook",
+            "list_webhooks",
+            "webhook_deliveries",
         ]
     );
     for t in tools {
@@ -404,10 +407,22 @@ async fn request_log_chaos_invariants_and_reset_errors() {
     assert_eq!(after["entries"].as_array().unwrap().len(), 1);
     assert_eq!(after["entries"][0]["request_id"], "req_3");
 
-    mcp.ok("set_chaos", json!({"service": "github", "seed": 3, "rate_limit_prob": 0.5, "fail_after_commit_once": {"create_issue": 1}})).await;
+    let (is_error, bad_chaos) = mcp
+        .call(
+            "set_chaos",
+            json!({"service": "github", "fail_after_commit_once": {"create_issue": 1}}),
+        )
+        .await;
+    assert!(is_error);
+    assert_eq!(bad_chaos["status"], 400);
+
+    mcp.ok("set_chaos", json!({"service": "github", "seed": 3, "rate_limit_prob": 0.5, "fail_after_commit_once": {"POST /repos/{owner}/{repo}/issues": 1}})).await;
     let state = mcp.ok("get_state", json!({"service": "github"})).await;
     assert_eq!(state["chaos"]["config"]["rate_limit_prob"], 0.5);
-    assert_eq!(state["chaos"]["remaining_once"]["create_issue"], 1);
+    assert_eq!(
+        state["chaos"]["remaining_once"]["POST /repos/{owner}/{repo}/issues"],
+        1
+    );
 
     let inv = mcp
         .ok("check_invariants", json!({"service": "github"}))

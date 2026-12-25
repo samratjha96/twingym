@@ -3,7 +3,10 @@ use crate::{
     issues,
     model::*,
 };
-use axum::{http::StatusCode, response::Response};
+use axum::{
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use twingym_core::World;
@@ -36,10 +39,44 @@ pub fn get_pull(cx: &Context<'_>) -> Result<Response> {
     )))
 }
 
+pub fn files(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let pull = get(cx.world, PULLS, &repo.item_key(number))?;
+    // The twin has refs rather than Git trees. Derive a stable diff from the
+    // stored head, independent of edits to the PR's title and description.
+    let head = pull["head"]["sha"].as_str().unwrap();
+    let filename = format!("changes/pr-{number}.md");
+    let line = format!("Update from commit {head}.");
+    cx.page(
+        vec![json!({
+            "sha": synthetic_sha(&["file", &line]), "filename": filename,
+            "status": "added", "additions": 1, "deletions": 0, "changes": 1,
+            "patch": format!("@@ -0,0 +1 @@\n+{line}")
+        })],
+        None,
+    )
+}
+
+pub fn merge_status(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let pull = get(cx.world, PULLS, &repo.item_key(cx.number("number")?))?;
+    if pull["merged"] == true {
+        Ok(StatusCode::NO_CONTENT.into_response())
+    } else {
+        Err(ApiError::not_found())
+    }
+}
+
 pub fn create(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
-    let pull = create_record(cx.world, &repo, &cx.body)?;
-    Ok(created(projection(&repo, pull, &[])))
+    let pull = projection(&repo, create_record(cx.world, &repo, &cx.body)?, &[]);
+    cx.emit(
+        &repo,
+        "pull_request",
+        json!({"action": "opened", "number": pull["number"], "pull_request": pull}),
+    )?;
+    Ok(created(pull))
 }
 
 pub fn create_record(world: &World, repo: &Repo, fields: &Value) -> Result<Value> {
@@ -248,6 +285,12 @@ pub fn merge(cx: &Context<'_>) -> Result<Response> {
     pull["merge_commit_sha"] = json!(sha);
     pull["merged"] = json!(true);
     cx.world.put(PULLS, &key, &pull)?;
+    let pull = projection(&repo, pull, &repo.items(cx.world, COMMENTS)?);
+    cx.emit(
+        &repo,
+        "pull_request",
+        json!({"action": "closed", "number": pull["number"], "pull_request": pull}),
+    )?;
     Ok(ok(
         json!({ "sha": sha, "merged": true, "message": "Pull Request successfully merged" }),
     ))
@@ -268,12 +311,25 @@ pub fn list_reviews(cx: &Context<'_>) -> Result<Response> {
 }
 
 pub fn create_review(cx: &Context<'_>) -> Result<Response> {
-    Ok(ok(public(add_review(
-        cx.world,
-        &cx.repo()?,
-        cx.number("number")?,
-        &cx.body,
-    )?)))
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let review = public(add_review(cx.world, &repo, number, &cx.body)?);
+    let pull = projection(
+        &repo,
+        get(cx.world, PULLS, &repo.item_key(number))?,
+        &repo.items(cx.world, COMMENTS)?,
+    );
+    let action = if review["state"] == "PENDING" {
+        "created"
+    } else {
+        "submitted"
+    };
+    cx.emit(
+        &repo,
+        "pull_request_review",
+        json!({"action": action, "review": review, "pull_request": pull}),
+    )?;
+    Ok(ok(review))
 }
 
 pub fn add_review(world: &World, repo: &Repo, n: u64, fields: &Value) -> Result<Value> {

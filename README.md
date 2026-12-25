@@ -2,14 +2,15 @@
 
 Open-source, self-hosted LocalStack for SaaS and agent APIs.
 
-TwinGym runs stateful, deterministic local twins of third-party APIs (Stripe, GitHub, Linear) inside a single static Rust binary (~28 MB Docker image) backed by an in-memory SQLite world engine. Your app, test suite, or AI agent talks to `https://api.stripe.com`, `https://api.github.com`, and `https://api.linear.app` with zero code changes while TwinGym intercepts traffic locally, tracks a shared virtual clock, injects reproducible faults, checks SQL business invariants, and snapshots or rewinds the entire world in milliseconds.
+TwinGym runs stateful, deterministic local twins of third-party APIs (**Stripe**, **GitHub**, **Linear**, **Slack**) inside a single static Rust binary (~28 MB Docker image) backed by an in-memory SQLite world engine. Your app, test suite, or event-driven AI agent talks to `https://api.stripe.com`, `https://api.github.com`, `https://api.linear.app`, and `https://slack.com` with zero code changes while TwinGym intercepts traffic locally, delivers signed webhooks to local loopback agents, advances a shared virtual clock (driving trials and subscription renewals), injects reproducible faults, checks SQL business invariants, and snapshots or rewinds the entire world in milliseconds.
 
 ## Why TwinGym
 
 - **Zero-code-change HTTPS interception (`twingym exec`)**: Generates an ephemeral local CA and TLS certificates on the fly, sets `HTTPS_PROXY` and CA bundle variables for your subprocess (`curl`, Python `requests`/`httpx`, Node `fetch`/`https`, Go `net/http`), routes simulated vendor hosts to TwinGym, and refuses all other hosts with `502` so tests never touch live vendors.
-- **Deterministic multi-service worlds**: Stripe, GitHub, and Linear share one SQLite database, one virtual clock, and atomic `snapshot` / `restore` / `.pod` export and import.
-- **Adversarial chaos and business invariants**: Inject seeded rate limits (`429`), latency, and `fail_after_commit` (`502` after the write succeeds) to test retry and idempotency logic, then run SQL invariants to catch over-refunds, orphaned comments, or broken references.
-- **Native AI agent control (`twingym mcp` + Web Console)**: Ships a stdio MCP server (13 tools) for Claude Code, Codex, and OpenCode, an agent skill in `skills/twingym/SKILL.md`, and an embedded descriptor-driven Web Console at `http://127.0.0.1:5110/`.
+- **Event-driven webhooks for AI agents (`/_twin/webhooks`)**: Subscribe any local loopback callback (`http://127.0.0.1:<port>/webhook`) to domain events emitted by Linear (`Issue`, `Comment`), GitHub (`issues`, `issue_comment`, `pull_request`, `pull_request_review`), Slack (`message`, `app_mention`), and Stripe (`invoice.paid`, `charge.refunded`, etc.) with service-native HMAC signatures. Build and test event-driven agentic bots without enterprise accounts or sandboxes.
+- **Deterministic multi-service worlds**: Stripe, GitHub, Linear, and Slack share one SQLite database, one virtual clock (with clock-driven Stripe trial expiry and subscription renewal), and atomic `snapshot` / `restore` / `.pod` export and import.
+- **Adversarial chaos and business invariants**: `GET /_twin/services` advertises exact `chaos_operations` keys and `POST /_twin/chaos` rejects unknown operation names with `400`. Inject seeded rate limits (`429`), latency, and `fail_after_commit` (`502` after the write succeeds), then run SQL invariants to catch over-refunds, orphaned comments, broken thread parents, or invalid references.
+- **Native AI agent control (`twingym mcp` + Web Console)**: Ships a stdio MCP server (16 tools) for Claude Code, Codex, and OpenCode, an agent skill in `skills/twingym/SKILL.md`, and an embedded descriptor-driven Web Console at `http://127.0.0.1:5110/`.
 - **Self-hosted ready**: Single static `FROM scratch` Docker image with `TWINGYM_ADMIN_TOKEN` control-plane authentication and an optional LocalStack AWS sidecar in `docker-compose.yml`.
 
 ## Quick start
@@ -22,8 +23,11 @@ cargo build --release -p twingym-cli
 ./target/release/twingym serve \
   --seed stripe:ecommerce_dispute \
   --seed github:triage_repo \
-  --seed linear:engineering_sprint
+  --seed linear:engineering_sprint \
+  --seed slack:incident_room
 ```
+
+(Or run `cargo install --path crates/twingym-cli` to put `twingym` on your `PATH`.)
 
 Open the Web Console at `http://127.0.0.1:5110/`.
 
@@ -31,30 +35,34 @@ Open the Web Console at `http://127.0.0.1:5110/`.
 
 ```sh
 # Stripe (https://api.stripe.com)
-twingym exec -- curl -s -u sk_test_local: https://api.stripe.com/v1/customers
+./target/release/twingym exec -- curl -s -u sk_test_local: https://api.stripe.com/v1/customers
 
 # GitHub (https://api.github.com)
-twingym exec -- curl -s -H "Authorization: Bearer ghp_local" \
+./target/release/twingym exec -- curl -s -H "Authorization: Bearer ghp_local" \
   https://api.github.com/repos/octocat/twingym-demo/issues
 
 # Linear GraphQL (https://api.linear.app)
-twingym exec -- curl -s -XPOST https://api.linear.app/graphql \
+./target/release/twingym exec -- curl -s -XPOST https://api.linear.app/graphql \
   -H "Authorization: lin_api_local" \
   -H "Content-Type: application/json" \
-  -d '{"query":"{ issues(first: 5) { nodes { identifier title } } }"}'
+  -d '{"query":"{ issues(first: 5) { nodes { identifier title assignee { name } } } }"}'
+
+# Slack Web API (https://slack.com)
+./target/release/twingym exec -- curl -s -H "Authorization: Bearer xoxb-local" \
+  https://slack.com/api/conversations.list
 ```
 
 ### 3. Connect a coding agent via MCP
 
 ```sh
 # Claude Code
-claude mcp add twingym -- twingym mcp
+claude mcp add twingym -- ./target/release/twingym mcp
 
 # Codex
-codex mcp add twingym -- twingym mcp
+codex mcp add twingym -- ./target/release/twingym mcp
 ```
 
-See [skills/twingym/SKILL.md](skills/twingym/SKILL.md) for the full MCP tool table, OpenCode configuration, and agent testing recipes.
+See [skills/twingym/SKILL.md](skills/twingym/SKILL.md) for the full 16-tool MCP table, OpenCode configuration, webhook recipes, and fault-injection examples.
 
 ### 4. Self-host with Docker
 
@@ -70,16 +78,17 @@ See [twingym.yaml.example](twingym.yaml.example) for the deployment reference.
 
 | Service | Host | Mount | Fixtures | Highlights |
 |---|---|---|---|---|
-| **Stripe** (`twin-stripe`) | `api.stripe.com` | `/` | `ecommerce_dispute` | `/v1` customers, products, prices, payment intents, charges, refunds, subscriptions, invoices, events; form + JSON bodies; `Idempotency-Key` replay; signed webhooks; over-refund SQL invariants; opt-in live parity test |
-| **GitHub** (`twin-github`) | `api.github.com` | `/github` | `triage_repo` | Repos, issues, labels, comments, pull requests, reviews, check runs, merge state machine, RFC 5988 `Link` pagination, SQL invariants |
-| **Linear** (`twin-linear`) | `api.linear.app` | `/linear` | `engineering_sprint` | Stateful `/graphql` for teams, workflow states, cycles, projects, labels, issues, comments; Relay cursor pagination; query depth/fanout/fragment-cycle DoS bounds; SQL invariants |
+| **Stripe** (`twin-stripe`) | `api.stripe.com` | `/` | `ecommerce_dispute` | `/v1` customers, products, prices, payment intents, charges, refunds, disputes, payment methods, subscriptions, invoices, events; `expand[]`; clock-driven trial expiry & renewal invoices; form + JSON bodies; `Idempotency-Key` replay; signed webhooks; SQL invariants; opt-in live parity test |
+| **GitHub** (`twin-github`) | `api.github.com` | `/github` | `triage_repo` | `/user`, `/search/issues`, repos, branches, issues with assignee/label filters, comments, pull requests, changed files, reviews, check runs, `GET`/`PUT /pulls/{n}/merge`, RFC 5988 `Link` pagination, signed webhooks, SQL invariants |
+| **Linear** (`twin-linear`) | `api.linear.app` | `/linear` | `engineering_sprint` | Stateful `/graphql` for `viewer`, users, teams, workflow states, cycles, projects, labels, issues (`assignee`, `estimate`, `dueDate`), comments; `cycle`/`project`/`assignee` filters; Relay cursor pagination; query depth/fanout/fragment-cycle DoS bounds; signed `Issue`/`Comment` webhooks; SQL invariants |
+| **Slack** (`twin-slack`) | `slack.com`, `api.slack.com` | `/slack` | `incident_room` | `auth.test`, `users.list`/`info`, `conversations.list`/`info`/`create`/`history`/`replies`, `chat.postMessage`/`update`, `reactions.add`/`get`; JSON + form + query params; Events API (`message`, `app_mention`) signed webhooks; SQL invariants |
 
 ## Control API (`/_twin/*`)
 
 When `TWINGYM_ADMIN_TOKEN` is set, all control routes except `/_twin/health` require `X-TwinGym-Admin-Token`. Requests arriving with a simulated vendor `Host` header cannot access `/_twin/*`.
 
 - `GET /_twin/health`
-- `GET /_twin/services`
+- `GET /_twin/services` (includes `fixtures`, `resources`, `chaos_operations`, `invariants`)
 - `GET /_twin/state?service=<name>`
 - `GET /_twin/log?service=<name>&after=<seq>`
 - `POST /_twin/reset` (`{initial_time?, service?, fixture?, seeds?: [{service, fixture}]}`)
@@ -88,21 +97,25 @@ When `TWINGYM_ADMIN_TOKEN` is set, all control routes except `/_twin/health` req
 - `POST /_twin/clock/advance` (`{seconds}`)
 - `POST /_twin/chaos` (`{service, seed?, rate_limit_prob?, latency_ms?, fail_after_commit?, fail_after_commit_once?}`)
 - `POST /_twin/invariants/check` (`{service?}`)
+- `POST /_twin/webhooks` (`{service, url, events?, secret?}`) / `GET /_twin/webhooks` / `DELETE /_twin/webhooks/{id}`
+- `GET /_twin/webhooks/deliveries?service=<name>`
 - `GET /_twin/pod/export` / `POST /_twin/pod/import`
 
 ## Workspace layout
 
-- `crates/twingym-core`: Deterministic SQLite `World` engine, `Twin` trait, `ChaosEngine`, SQL invariant checker, `.pod` serialization, host router, and `/_twin/*` control plane.
+- `crates/twingym-core`: Deterministic SQLite `World` engine, `Twin` trait, `ChaosEngine`, SQL invariant checker, loopback webhook outbox, `.pod` serialization, host router, and `/_twin/*` control plane.
 - `crates/twingym-proxy`: Ephemeral local CA and HTTPS MITM intercept gateway (`twingym exec`).
-- `crates/twingym-mcp`: Local stdio MCP server (`twingym mcp`) and embedded Web Console.
+- `crates/twingym-mcp`: Local stdio MCP server (`twingym mcp`, 16 tools) and embedded Web Console.
 - `crates/twin-stripe`: Stateful Stripe `/v1` twin and opt-in live parity harness.
 - `crates/twin-github`: Stateful GitHub REST twin.
 - `crates/twin-linear`: Stateful Linear GraphQL twin.
+- `crates/twin-slack`: Stateful Slack Web API & Events API twin.
 - `crates/twingym-cli`: Unified `twingym` binary (`serve`, `exec`, `mcp`).
 
 ## Development
 
 ```sh
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```

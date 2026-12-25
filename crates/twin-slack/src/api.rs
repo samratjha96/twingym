@@ -1,0 +1,324 @@
+use crate::{
+    BOT_ID, BOT_USER, CHANNELS, CHAOS_OPERATIONS, SERVICE, TEAM_ID, USERS, channel_data, messages,
+};
+use axum::{
+    Form, Json, Router,
+    body::Bytes,
+    extract::{FromRequest, OriginalUri, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde_json::{Map, Value, json};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use twingym_core::{CoreError, World};
+
+pub(crate) type Result<T> = std::result::Result<T, ApiError>;
+
+#[derive(Debug)]
+pub(crate) enum ApiError {
+    Slack(&'static str),
+    Internal,
+}
+
+impl From<CoreError> for ApiError {
+    fn from(_: CoreError) -> Self {
+        Self::Internal
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Slack(code) => error(StatusCode::OK, code),
+            Self::Internal => error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error"),
+        }
+    }
+}
+
+fn error(status: StatusCode, code: &str) -> Response {
+    (status, Json(json!({"ok": false, "error": code}))).into_response()
+}
+
+#[derive(Clone, Copy)]
+struct Fault(&'static str);
+
+pub(crate) fn router(world: Arc<World>) -> Router {
+    Router::new()
+        .route("/api/{method}", get(endpoint).post(endpoint))
+        .layer(middleware::from_fn_with_state(world.clone(), protocol))
+        .with_state(world)
+}
+
+async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|uri| &uri.0)
+        .unwrap_or_else(|| req.uri())
+        .path()
+        .to_owned();
+    let latency = world.chaos_latency_ms(SERVICE);
+    if latency != 0 {
+        tokio::time::sleep(Duration::from_millis(latency)).await;
+    }
+    let mut response = next.run(req).await;
+    let request_id = world.next_id("slack_req");
+    let _ = world.record_request(
+        SERVICE,
+        method.as_str(),
+        &path,
+        response.status().as_u16(),
+        &request_id,
+        false,
+        response.extensions().get::<Fault>().map(|fault| fault.0),
+    );
+    response.headers_mut().insert(
+        "x-slack-req-id",
+        HeaderValue::from_str(&request_id).unwrap(),
+    );
+    response
+}
+
+async fn endpoint(
+    State(world): State<Arc<World>>,
+    Path(method): Path<String>,
+    req: Request,
+) -> Result<Response> {
+    let verb = req.method().clone();
+    if !matches!(verb, Method::GET | Method::POST) {
+        return Ok(error(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_supported",
+        ));
+    }
+    let bearer = has_bearer(req.headers());
+    let params = Params::extract(req).await?;
+    if !bearer
+        && params
+            .string("token")
+            .is_none_or(|token| token.trim().is_empty())
+    {
+        return Err(ApiError::Slack("not_authed"));
+    }
+
+    let _op = world.lock_op();
+    if world.should_rate_limit(SERVICE) {
+        let mut response = error(StatusCode::TOO_MANY_REQUESTS, "ratelimited");
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        response.extensions_mut().insert(Fault("rate_limit"));
+        return Ok(response);
+    }
+    let result = call(&world, &method, &params)?;
+    if verb == Method::POST {
+        let operation = format!("POST /api/{method}");
+        if CHAOS_OPERATIONS.contains(&operation.as_str())
+            && world.should_fail_after_commit(SERVICE, &operation)
+        {
+            let mut response = error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
+            response.extensions_mut().insert(Fault("fail_after_commit"));
+            return Ok(response);
+        }
+    }
+    Ok(Json(result).into_response())
+}
+
+fn has_bearer(headers: &HeaderMap) -> bool {
+    let mut parts = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .split_ascii_whitespace();
+    parts
+        .next()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("Bearer"))
+        && parts.next().is_some()
+        && parts.next().is_none()
+}
+
+pub(crate) struct Params(Map<String, Value>);
+
+impl Params {
+    async fn extract(mut req: Request) -> Result<Self> {
+        type Strings = HashMap<String, String>;
+        let invalid = |_| ApiError::Slack("invalid_arguments");
+        let query = Query::<Strings>::try_from_uri(req.uri())
+            .map_err(invalid)?
+            .0;
+        let mut params: Map<_, _> = query
+            .into_iter()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .split(';')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if content_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            // Axum's Form reads the URI for GET requests; we already parsed the URI.
+            *req.method_mut() = Method::POST;
+            let Form(body) = Form::<Strings>::from_request(req, &())
+                .await
+                .map_err(|_| ApiError::Slack("invalid_form_data"))?;
+            params.extend(body.into_iter().map(|(k, v)| (k, Value::String(v))));
+        } else {
+            let body = Bytes::from_request(req, &())
+                .await
+                .map_err(|_| ApiError::Slack("invalid_post_type"))?;
+            if !body.is_empty() {
+                let body = serde_json::from_slice::<Map<String, Value>>(&body)
+                    .map_err(|_| ApiError::Slack("invalid_json"))?;
+                params.extend(body);
+            }
+        }
+        Ok(Self(params))
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name)
+    }
+
+    pub(crate) fn string(&self, name: &str) -> Option<&str> {
+        self.get(name).and_then(Value::as_str)
+    }
+
+    pub(crate) fn optional_string(&self, name: &str) -> Result<Option<&str>> {
+        self.get(name)
+            .map(|value| value.as_str().ok_or(ApiError::Slack("invalid_arguments")))
+            .transpose()
+    }
+
+    pub(crate) fn required(&self, name: &str) -> Result<&str> {
+        self.optional_string(name)?
+            .filter(|v| !v.is_empty())
+            .ok_or(ApiError::Slack("invalid_arguments"))
+    }
+
+    pub(crate) fn flag(&self, name: &str) -> bool {
+        matches!(self.get(name), Some(Value::Bool(true))) || self.string(name) == Some("true")
+    }
+
+    pub(crate) fn page(&self, items: &mut Vec<Value>, key: &str) -> Result<String> {
+        let limit = match self.get("limit") {
+            None => 100,
+            Some(value) => value
+                .as_u64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|n| *n > 0)
+                .ok_or(ApiError::Slack("invalid_limit"))?
+                .min(999) as usize,
+        };
+        if let Some(cursor) = self
+            .optional_string("cursor")?
+            .filter(|cursor| !cursor.is_empty())
+        {
+            let marker = cursor
+                .strip_prefix("cursor_")
+                .ok_or(ApiError::Slack("invalid_cursor"))?;
+            let position = items
+                .iter()
+                .position(|item| item[key] == marker)
+                .ok_or(ApiError::Slack("invalid_cursor"))?;
+            items.drain(..=position);
+        }
+        let cursor = if items.len() > limit {
+            let marker = items[limit - 1][key].as_str().unwrap();
+            format!("cursor_{marker}")
+        } else {
+            String::new()
+        };
+        items.truncate(limit);
+        Ok(cursor)
+    }
+}
+
+fn call(world: &World, method: &str, params: &Params) -> Result<Value> {
+    match method {
+        "auth.test" => Ok(json!({
+            "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": "twingym-bot",
+            "team_id": TEAM_ID, "user_id": BOT_USER, "bot_id": BOT_ID
+        })),
+        "users.list" => {
+            let mut users = world.list(USERS)?;
+            let cursor = params.page(&mut users, "id")?;
+            Ok(json!({"ok": true, "members": users, "response_metadata": {"next_cursor": cursor}}))
+        }
+        "users.info" => {
+            let user = world
+                .get(USERS, params.required("user")?)?
+                .ok_or(ApiError::Slack("user_not_found"))?;
+            Ok(json!({"ok": true, "user": user}))
+        }
+        "conversations.list" => {
+            let mut channels = world.list(CHANNELS)?;
+            let types = params.string("types").unwrap_or("public_channel");
+            channels.retain(|channel| {
+                let kind = if channel["is_private"] == true {
+                    "private_channel"
+                } else {
+                    "public_channel"
+                };
+                types.split(',').any(|ty| ty.trim() == kind)
+                    && (!params.flag("exclude_archived") || channel["is_archived"] != true)
+            });
+            let cursor = params.page(&mut channels, "id")?;
+            Ok(
+                json!({"ok": true, "channels": channels, "response_metadata": {"next_cursor": cursor}}),
+            )
+        }
+        "conversations.info" => {
+            let channel = find_channel(world, params.required("channel")?)?;
+            Ok(json!({"ok": true, "channel": channel}))
+        }
+        "conversations.create" => create_channel(world, params),
+        "conversations.history" => messages::history(world, params, false),
+        "conversations.replies" => messages::history(world, params, true),
+        "chat.postMessage" => messages::post(world, params),
+        "chat.update" => messages::update(world, params),
+        "reactions.add" => messages::add_reaction(world, params),
+        "reactions.get" => messages::get_reactions(world, params),
+        _ => Err(ApiError::Slack("unknown_method")),
+    }
+}
+
+pub(crate) fn find_channel(world: &World, value: &str) -> Result<Value> {
+    if let Some(channel) = world.get(CHANNELS, value)? {
+        return Ok(channel);
+    }
+    let name = value.strip_prefix('#').unwrap_or(value);
+    world
+        .list(CHANNELS)?
+        .into_iter()
+        .find(|channel| channel["name"] == name)
+        .ok_or(ApiError::Slack("channel_not_found"))
+}
+
+fn create_channel(world: &World, params: &Params) -> Result<Value> {
+    let name = params.required("name")?;
+    if name.len() > 80
+        || !name
+            .bytes()
+            .all(|ch| matches!(ch, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return Err(ApiError::Slack("invalid_name"));
+    }
+    if world
+        .list(CHANNELS)?
+        .iter()
+        .any(|channel| channel["name"] == name)
+    {
+        return Err(ApiError::Slack("name_taken"));
+    }
+    let id = world.next_id("C");
+    let channel = channel_data(&id, name, params.flag("is_private"), BOT_USER, world.now());
+    world.put(CHANNELS, &id, &channel)?;
+    Ok(json!({"ok": true, "channel": channel}))
+}

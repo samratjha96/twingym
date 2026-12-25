@@ -30,24 +30,101 @@ pub fn list(cx: &Context<'_>) -> Result<Response> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
+    let assignee = cx.query("assignee");
     let comments = repo.items(cx.world, COMMENTS)?;
     let values = records(cx.world, &repo)?
         .into_iter()
         .filter(|i| state == "all" || i["state"] == state)
+        .filter(|i| labels.iter().all(|name| has_label(i, name)))
         .filter(|i| {
-            labels.iter().all(|name| {
-                i["labels"].as_array().is_some_and(|items| {
-                    items.iter().any(|l| {
-                        l["name"]
-                            .as_str()
-                            .is_some_and(|n| n.eq_ignore_ascii_case(name))
-                    })
-                })
-            })
+            assignee
+                .as_deref()
+                .is_none_or(|login| matches_assignee(i, login))
         })
         .map(|i| issue_response(&repo, i, &comments))
         .collect();
     cx.page(values, None)
+}
+
+fn has_label(issue: &Value, name: &str) -> bool {
+    issue["labels"].as_array().is_some_and(|items| {
+        items.iter().any(|label| {
+            label["name"]
+                .as_str()
+                .is_some_and(|value| value.to_lowercase() == name.to_lowercase())
+        })
+    })
+}
+
+fn matches_assignee(issue: &Value, login: &str) -> bool {
+    let items = issue["assignees"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    match login {
+        "none" => items.is_empty(),
+        "*" => !items.is_empty(),
+        _ => items.iter().any(|user| {
+            user["login"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(login))
+        }),
+    }
+}
+
+pub fn search(cx: &Context<'_>) -> Result<Response> {
+    let query = cx
+        .query("q")
+        .filter(|q| !q.trim().is_empty())
+        .ok_or_else(|| ApiError::invalid("q", "must not be blank"))?
+        .to_lowercase();
+    let mut quoted = false;
+    let (repos, terms): (Vec<_>, Vec<_>) = query
+        .split(|ch: char| {
+            if ch == '"' {
+                quoted = !quoted;
+            }
+            ch.is_whitespace() && !quoted
+        })
+        .filter(|term| !term.is_empty())
+        .partition(|term| term.starts_with("repo:"));
+    if quoted {
+        return Err(ApiError::invalid("q", "unterminated quoted term"));
+    }
+    let mut matches = Vec::new();
+    for data in cx.world.list(REPOS)? {
+        let key = data["full_name"].as_str().unwrap().to_ascii_lowercase();
+        if !repos.is_empty() && !repos.iter().any(|term| term[5..].trim_matches('"') == key) {
+            continue;
+        }
+        let repo = Repo { key, data };
+        let comments = repo.items(cx.world, COMMENTS)?;
+        matches.extend(
+            records(cx.world, &repo)?
+                .into_iter()
+                .filter(|issue| terms.iter().all(|term| matches_search(issue, term)))
+                .map(|issue| issue_response(&repo, issue, &comments)),
+        );
+    }
+    matches.sort_by_key(|i| std::cmp::Reverse(i["id"].as_u64()));
+    cx.search_page(matches)
+}
+
+fn matches_search(issue: &Value, term: &str) -> bool {
+    let is_pull = issue.get("pull_request").is_some();
+    match term {
+        "is:issue" => !is_pull,
+        "is:pr" => is_pull,
+        "is:open" => issue["state"] == "open",
+        "is:closed" => issue["state"] == "closed",
+        _ if term.starts_with("label:") => has_label(issue, term[6..].trim_matches('"')),
+        _ if term.starts_with("assignee:") => matches_assignee(issue, term[9..].trim_matches('"')),
+        _ => ["title", "body"].iter().any(|field| {
+            issue[field]
+                .as_str()
+                .is_some_and(|value| value.to_lowercase().contains(term.trim_matches('"')))
+        }),
+    }
 }
 
 pub fn get_issue(cx: &Context<'_>) -> Result<Response> {
@@ -62,7 +139,9 @@ pub fn get_issue(cx: &Context<'_>) -> Result<Response> {
 
 pub fn create(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
-    Ok(created(public(create_record(cx.world, &repo, &cx.body)?)))
+    let issue = public(create_record(cx.world, &repo, &cx.body)?);
+    cx.emit(&repo, "issues", json!({"action": "opened", "issue": issue}))?;
+    Ok(created(issue))
 }
 
 pub fn create_record(world: &World, repo: &Repo, fields: &Value) -> Result<Value> {
@@ -125,12 +204,17 @@ fn apply_fields(world: &World, repo: &Repo, v: &mut Value, fields: &Value) -> Re
         v["labels"] = json!(labels);
     }
     if let Some(names) = strings(fields, "assignees")? {
-        let assignees: Vec<_> = names.into_iter().map(user).collect();
+        let mut seen = std::collections::HashSet::new();
+        let assignees: Vec<_> = names
+            .into_iter()
+            .filter(|name| seen.insert(name.to_ascii_lowercase()))
+            .map(user)
+            .collect();
         v["assignee"] = assignees.first().cloned().unwrap_or(Value::Null);
         v["assignees"] = json!(assignees);
     } else if fields.get("assignee").is_some() {
         let assignee = string(fields, "assignee")?
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(user);
         v["assignees"] = json!(assignee.iter().collect::<Vec<_>>());
         v["assignee"] = json!(assignee);
@@ -185,9 +269,17 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
     let number = cx.number("number")?;
     let key = repo.item_key(number);
     let (mut pull, mut issue) = find(cx.world, &repo, number)?;
+    let previous = issue.clone();
     apply_fields(cx.world, &repo, &mut issue, &cx.body)?;
     let merged = pull.as_ref().is_some_and(|p| p["merged"] == true);
     change_state(cx.world, &mut issue, &cx.body, merged)?;
+    let action = if previous["state"] == issue["state"] {
+        "edited"
+    } else if issue["state"] == "closed" {
+        "closed"
+    } else {
+        "reopened"
+    };
     let response = issue_response(&repo, issue.clone(), &repo.items(cx.world, COMMENTS)?);
     if let Some(pull) = pull.as_mut() {
         pull["issue"] = issue;
@@ -195,6 +287,18 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
     } else {
         cx.world.put(ISSUES, &key, &issue)?;
     }
+    let mut payload = json!({"action": action, "issue": response});
+    if action == "edited" {
+        let changes: serde_json::Map<_, _> = ["title", "body"]
+            .into_iter()
+            .filter(|field| previous[field] != response[field])
+            .map(|field| (field.to_owned(), json!({"from": previous[field]})))
+            .collect();
+        if !changes.is_empty() {
+            payload["changes"] = Value::Object(changes);
+        }
+    }
+    cx.emit(&repo, "issues", payload)?;
     Ok(ok(response))
 }
 
@@ -244,12 +348,16 @@ pub fn list_comments(cx: &Context<'_>) -> Result<Response> {
 
 pub fn create_comment(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
-    Ok(created(public(add_comment(
-        cx.world,
+    let number = cx.number("number")?;
+    let comment = public(add_comment(cx.world, &repo, number, &cx.body)?);
+    let (_, issue) = find(cx.world, &repo, number)?;
+    let issue = issue_response(&repo, issue, &repo.items(cx.world, COMMENTS)?);
+    cx.emit(
         &repo,
-        cx.number("number")?,
-        &cx.body,
-    )?)))
+        "issue_comment",
+        json!({"action": "created", "issue": issue, "comment": comment}),
+    )?;
+    Ok(created(comment))
 }
 
 pub fn add_comment(world: &World, repo: &Repo, n: u64, fields: &Value) -> Result<Value> {

@@ -111,6 +111,29 @@ pub fn definitions() -> Value {
             json!({"snapshot_id": {"type": "string"}, "service": service}),
             &[]
         ),
+        tool(
+            "register_webhook",
+            "Subscribe a local loopback URL (127.0.0.1 or ::1) to domain webhook events emitted by a twin.",
+            json!({
+                "service": service,
+                "url": {"type": "string", "description": "Loopback webhook target URL, e.g. http://127.0.0.1:9000/webhook."},
+                "events": {"type": "array", "items": {"type": "string"}, "description": "Optional event type filter; omit or pass [] for all events."},
+                "secret": {"type": "string", "description": "Optional HMAC signing secret."},
+            }),
+            &["service", "url"]
+        ),
+        tool(
+            "list_webhooks",
+            "List registered webhook subscriptions, optionally filtered by service.",
+            json!({"service": service}),
+            &[]
+        ),
+        tool(
+            "webhook_deliveries",
+            "Inspect webhook deliveries recorded in the outbox, optionally filtered by service.",
+            json!({"service": service}),
+            &[]
+        ),
     ])
 }
 
@@ -149,6 +172,7 @@ fn check(schema: &Value, value: &Value, at: &str) -> Result<(), String> {
         "integer" => value.is_i64() || value.is_u64(),
         "number" => value.is_number(),
         "boolean" => value.is_boolean(),
+        "array" => value.is_array(),
         "object" => value.is_object(),
         _ => true,
     };
@@ -342,6 +366,15 @@ impl Control {
                 out["baseline"] = json!(label);
                 self.last_capture = Some(current);
                 Ok(out)
+            }
+            "register_webhook" => self.post("/webhooks", args.clone()).await,
+            "list_webhooks" => {
+                let q = opt_str(args, "service")?.map(|s| ("service", s));
+                self.get("/webhooks", q.as_slice()).await
+            }
+            "webhook_deliveries" => {
+                let q = opt_str(args, "service")?.map(|s| ("service", s));
+                self.get("/webhooks/deliveries", q.as_slice()).await
             }
             _ => Err(err(format!("unknown tool: {name}"))),
         }

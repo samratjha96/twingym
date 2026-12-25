@@ -1,4 +1,4 @@
-use crate::{Resource, billing, payments, resources, webhook};
+use crate::{Resource, billing, disputes, payment_methods, payments, resources, webhook};
 use axum::{
     Json, body, extract,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -11,7 +11,45 @@ use twingym_core::{CoreError, IdempotencyRecord, World};
 
 const SERVICE: &str = "stripe";
 const TTL: i64 = 86_400;
-const REFUND_OPERATION: &str = "POST /v1/refunds";
+pub(crate) const CHAOS_OPERATIONS: &[&str] = &[
+    "POST /v1/customers",
+    "POST /v1/customers/{id}",
+    "POST /v1/products",
+    "POST /v1/prices",
+    "POST /v1/payment_intents",
+    "POST /v1/payment_intents/{id}/confirm",
+    "POST /v1/payment_intents/{id}/capture",
+    "POST /v1/payment_intents/{id}/cancel",
+    "POST /v1/refunds",
+    "POST /v1/subscriptions",
+    "POST /v1/invoices",
+    "POST /v1/invoices/{id}/finalize",
+    "POST /v1/invoices/{id}/pay",
+    "POST /v1/disputes/{id}",
+    "POST /v1/disputes/{id}/close",
+    "POST /v1/payment_methods",
+    "POST /v1/payment_methods/{id}/attach",
+    "POST /v1/payment_methods/{id}/detach",
+    "POST /v1/webhook_endpoints",
+    "DELETE /v1/customers/{id}",
+    "DELETE /v1/subscriptions/{id}",
+];
+
+fn chaos_operation(method: &Method, path: &str) -> Option<&'static str> {
+    CHAOS_OPERATIONS.iter().copied().find(|op| {
+        let (verb, template) = op.split_once(' ').unwrap();
+        if verb != method.as_str() {
+            return false;
+        }
+        if let Some((prefix, suffix)) = template.split_once("{id}") {
+            return path
+                .strip_prefix(prefix)
+                .and_then(|tail| tail.strip_suffix(suffix))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+        }
+        path == template
+    })
+}
 pub(crate) type Result<T = Value> = std::result::Result<T, Error>;
 
 pub(crate) struct Error {
@@ -159,16 +197,33 @@ impl Context<'_> {
     }
 
     pub(crate) fn event(&mut self, kind: &str, object: &Value) -> Result<()> {
-        let mut event = Resource::Event.object(self.world);
-        fields(
-            &mut event,
-            json!({"type":kind, "api_version":"2024-06-20", "data":{"object":object},
-            "pending_webhooks":0, "request":{"id":self.request_id,"idempotency_key":self.key}}),
-        );
-        self.save(Resource::Event, &event)?;
-        self.events.push(event);
+        self.events.push(record_event(
+            self.world,
+            kind,
+            object,
+            Some(self.request_id),
+            self.key,
+        )?);
         Ok(())
     }
+}
+
+pub(crate) fn record_event(
+    world: &World,
+    kind: &str,
+    object: &Value,
+    request_id: Option<&str>,
+    key: Option<&str>,
+) -> std::result::Result<Value, CoreError> {
+    let mut event = Resource::Event.object(world);
+    fields(
+        &mut event,
+        json!({"type":kind, "api_version":"2024-06-20", "data":{"object":object},
+        "pending_webhooks":0, "request":{"id":request_id,"idempotency_key":key}}),
+    );
+    Resource::Event.put(world, &event)?;
+    world.emit_webhook(SERVICE, kind, &event)?;
+    Ok(event)
 }
 
 pub(crate) async fn handle(
@@ -312,9 +367,15 @@ fn execute(
             None,
         ));
     }
+    let expansions = expansions(query, body)?;
     let result = dispatch(ctx, method, path, query, body);
     let (status, payload) = match result {
-        Ok(payload) => (StatusCode::OK, payload),
+        Ok(mut payload) => {
+            for path in expansions {
+                expand(ctx.world, &mut payload, &path)?;
+            }
+            (StatusCode::OK, payload)
+        }
         Err(err) if err.status == StatusCode::PAYMENT_REQUIRED => (err.status, err.body()),
         Err(err) => return Err(err),
     };
@@ -332,11 +393,8 @@ fn execute(
         })?;
     }
     if status.is_success()
-        && *method == Method::POST
-        && path == "/v1/refunds"
-        && ctx
-            .world
-            .should_fail_after_commit(SERVICE, REFUND_OPERATION)
+        && chaos_operation(method, path)
+            .is_some_and(|operation| ctx.world.should_fail_after_commit(SERVICE, operation))
     {
         *fault = Some("fail_after_commit");
         return Err(Error::new(
@@ -394,6 +452,15 @@ fn dispatch(
             payments::cancel(ctx, id, body)
         }
         (&Method::POST, Resource::Refund, None, None) => payments::refund(ctx, body),
+        (&Method::POST, Resource::Dispute, Some(id), None) => disputes::update(ctx, id, body),
+        (&Method::POST, Resource::Dispute, Some(id), Some("close")) => disputes::close(ctx, id),
+        (&Method::POST, Resource::PaymentMethod, None, None) => payment_methods::create(ctx, body),
+        (&Method::POST, Resource::PaymentMethod, Some(id), Some("attach")) => {
+            payment_methods::attach(ctx, id, body)
+        }
+        (&Method::POST, Resource::PaymentMethod, Some(id), Some("detach")) => {
+            payment_methods::detach(ctx, id)
+        }
         (&Method::POST, Resource::Subscription, None, None) => billing::subscribe(ctx, body),
         (&Method::DELETE, Resource::Subscription, Some(id), None) => {
             billing::cancel_subscription(ctx, id)
@@ -408,6 +475,65 @@ fn dispatch(
         (&Method::POST, Resource::WebhookEndpoint, None, None) => webhook::register(ctx, body),
         _ => Err(Error::route()),
     }
+}
+
+fn expandable(field: &str) -> Option<Resource> {
+    match field {
+        "latest_charge" | "charge" => Some(Resource::Charge),
+        "customer" => Some(Resource::Customer),
+        "default_payment_method" => Some(Resource::PaymentMethod),
+        "latest_invoice" => Some(Resource::Invoice),
+        _ => None,
+    }
+}
+
+fn expansions<'a>(query: &'a Value, body: &'a Value) -> Result<Vec<Vec<&'a str>>> {
+    let mut result = Vec::new();
+    for params in [query, body] {
+        let Some(value) = params.get("expand") else {
+            continue;
+        };
+        for field in value
+            .as_array()
+            .ok_or_else(|| Error::invalid_value("expand"))?
+        {
+            let path: Vec<_> = field
+                .as_str()
+                .ok_or_else(|| Error::invalid_value("expand"))?
+                .split('.')
+                .collect();
+            if path.len() > 4
+                || path.iter().any(|field| field.is_empty())
+                || path.last().and_then(|field| expandable(field)).is_none()
+            {
+                return Err(Error::invalid_value("expand"));
+            }
+            result.push(path);
+        }
+    }
+    Ok(result)
+}
+
+fn expand(world: &World, object: &mut Value, path: &[&str]) -> Result<()> {
+    let Some((field, tail)) = path.split_first() else {
+        return Ok(());
+    };
+    if let Some(items) = object.as_array_mut() {
+        for item in items {
+            expand(world, item, path)?;
+        }
+    } else if object["object"] == "list" && *field != "data" {
+        expand(world, &mut object["data"], path)?;
+    } else if let Some(value) = object.get_mut(*field) {
+        if let Some(resource) = expandable(field)
+            && let Some(id) = value.as_str()
+            && let Some(expanded) = world.get(resource.table(), id)?
+        {
+            *value = webhook::public_object(expanded, resource);
+        }
+        expand(world, value, tail)?;
+    }
+    Ok(())
 }
 
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>> {

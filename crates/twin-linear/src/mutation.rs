@@ -1,14 +1,15 @@
 use async_graphql::{Context, InputObject, MaybeUndefined, Object, Result, SimpleObject};
+use serde_json::{Value, json};
 use std::collections::HashSet;
 use twingym_core::World;
 
-use crate::model::*;
+use crate::{GRAPHQL_OPERATION, model::*};
 
 pub(crate) const POST_COMMIT_ERROR: &str = "BAD_GATEWAY";
 pub(crate) const BAD_GATEWAY_MESSAGE: &str = "Bad Gateway";
 
-fn committed<T>(world: &World, operation: &str, payload: T) -> Result<T> {
-    if world.should_fail_after_commit("linear", operation) {
+fn committed<T>(world: &World, payload: T) -> Result<T> {
+    if world.should_fail_after_commit("linear", GRAPHQL_OPERATION) {
         Err(gql_error(POST_COMMIT_ERROR, BAD_GATEWAY_MESSAGE))
     } else {
         Ok(payload)
@@ -47,6 +48,15 @@ fn validate_issue(world: &World, issue: &Issue) -> Result<()> {
             return Err(bad_input("Project does not include the issue's team"));
         }
     }
+    if let Some(id) = &issue.assignee_id {
+        let _: User = required(world, USERS, id, "Assignee")?;
+    }
+    if let Some(due_date) = &issue.due_date
+        && !chrono::NaiveDate::parse_from_str(due_date, "%Y-%m-%d")
+            .is_ok_and(|date| date.to_string() == *due_date)
+    {
+        return Err(bad_input("Due date must use YYYY-MM-DD"));
+    }
     for id in &issue.label_ids {
         let label: IssueLabel = required(world, LABELS, id, "Issue label")?;
         if label
@@ -78,6 +88,9 @@ struct IssueCreateInput {
     label_ids: Option<Vec<String>>,
     project_id: Option<String>,
     cycle_id: Option<String>,
+    assignee_id: Option<String>,
+    estimate: Option<i32>,
+    due_date: Option<String>,
 }
 
 #[derive(InputObject)]
@@ -89,6 +102,9 @@ struct IssueUpdateInput {
     label_ids: Option<Vec<String>>,
     project_id: MaybeUndefined<String>,
     cycle_id: MaybeUndefined<String>,
+    assignee_id: MaybeUndefined<String>,
+    estimate: MaybeUndefined<i32>,
+    due_date: MaybeUndefined<String>,
 }
 
 #[derive(InputObject)]
@@ -176,12 +192,15 @@ impl Mutation {
             label_ids: unique(input.label_ids.unwrap_or_default()),
             project_id: input.project_id,
             cycle_id: input.cycle_id,
+            assignee_id: input.assignee_id,
+            estimate: input.estimate,
+            due_date: input.due_date,
         };
         validate_issue(world, &issue)?;
         issue.id = id(world);
         team.issue_count = number;
         put(world, TEAMS, &team.id, &team).map_err(storage_error)?;
-        save_issue(world, "issueCreate", issue)
+        save_issue(world, issue, Some("create"))
     }
 
     async fn issue_update(
@@ -213,9 +232,18 @@ impl Mutation {
         if let Some(cycle_id) = Option::from(input.cycle_id) {
             issue.cycle_id = cycle_id;
         }
+        if let Some(assignee_id) = Option::from(input.assignee_id) {
+            issue.assignee_id = assignee_id;
+        }
+        if let Some(estimate) = Option::from(input.estimate) {
+            issue.estimate = estimate;
+        }
+        if let Some(due_date) = Option::from(input.due_date) {
+            issue.due_date = due_date;
+        }
         validate_issue(world, &issue)?;
         issue.updated_at = timestamp(world.now());
-        save_issue(world, "issueUpdate", issue)
+        save_issue(world, issue, Some("update"))
     }
 
     async fn issue_delete(&self, ctx: &Context<'_>, id: String) -> Result<DeletePayload> {
@@ -229,7 +257,6 @@ impl Mutation {
         world.delete(ISSUES, &issue.id).map_err(storage_error)?;
         committed(
             world,
-            "issueDelete",
             DeletePayload {
                 success: true,
                 entity_id: issue.id,
@@ -254,9 +281,13 @@ impl Mutation {
             updated_at: now,
         };
         put(world, COMMENTS, &comment.id, &comment).map_err(storage_error)?;
+        let url = format!("{}#comment-{}", issue.url, comment.id);
+        let mut data = webhook_data(&comment)?;
+        data["userId"] = json!(VIEWER_ID);
+        data["url"] = json!(url);
+        emit_webhook(world, "Comment", "create", &url, data)?;
         committed(
             world,
-            "commentCreate",
             CommentPayload {
                 success: true,
                 comment,
@@ -277,7 +308,7 @@ impl Mutation {
         }
         validate_issue(world, &issue)?;
         issue.updated_at = timestamp(world.now());
-        save_issue(world, "issueAddLabel", issue)
+        save_issue(world, issue, None)
     }
 
     async fn issue_remove_label(
@@ -291,7 +322,7 @@ impl Mutation {
         let _: IssueLabel = required(world, LABELS, &label_id, "Issue label")?;
         issue.label_ids.retain(|id| id != &label_id);
         issue.updated_at = timestamp(world.now());
-        save_issue(world, "issueRemoveLabel", issue)
+        save_issue(world, issue, None)
     }
 
     async fn project_create(
@@ -327,7 +358,6 @@ impl Mutation {
         put(world, PROJECTS, &project.id, &project).map_err(storage_error)?;
         committed(
             world,
-            "projectCreate",
             ProjectPayload {
                 success: true,
                 project,
@@ -336,11 +366,41 @@ impl Mutation {
     }
 }
 
-fn save_issue(world: &World, operation: &str, issue: Issue) -> Result<IssuePayload> {
+fn emit_webhook(
+    world: &World,
+    event_type: &str,
+    action: &str,
+    url: &str,
+    data: Value,
+) -> Result<()> {
+    world
+        .emit_webhook(
+            "linear",
+            event_type,
+            &json!({
+                "action": action,
+                "type": event_type,
+                "createdAt": timestamp(world.now()),
+                "data": data,
+                "url": url,
+            }),
+        )
+        .map_err(storage_error)
+}
+
+fn webhook_data(value: &impl serde::Serialize) -> Result<Value> {
+    serde_json::to_value(value).map_err(|error| storage_error(error.into()))
+}
+
+fn save_issue(world: &World, issue: Issue, action: Option<&str>) -> Result<IssuePayload> {
     put(world, ISSUES, &issue.id, &issue).map_err(storage_error)?;
+    if let Some(action) = action {
+        let mut data = webhook_data(&issue)?;
+        data["creatorId"] = json!(VIEWER_ID);
+        emit_webhook(world, "Issue", action, &issue.url, data)?;
+    }
     committed(
         world,
-        operation,
         IssuePayload {
             success: true,
             issue,

@@ -119,6 +119,22 @@ pub fn user(login: &str) -> Value {
         "avatar_url": format!("https://avatars.githubusercontent.com/u/{id}?v=4"), "type": "User", "site_admin": false })
 }
 
+pub fn user_profile() -> Value {
+    let mut profile = user(LOGIN);
+    profile["name"] = json!("The Octocat");
+    for field in [
+        "company",
+        "blog",
+        "location",
+        "email",
+        "bio",
+        "twitter_username",
+    ] {
+        profile[field] = Value::Null;
+    }
+    profile
+}
+
 pub fn get(world: &World, table: &str, key: &str) -> Result<Value> {
     world.get(table, key)?.ok_or_else(ApiError::not_found)
 }

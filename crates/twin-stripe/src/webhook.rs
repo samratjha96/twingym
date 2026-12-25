@@ -15,8 +15,16 @@ use tokio::sync::Semaphore;
 use twingym_core::World;
 
 pub(crate) fn public_object(mut obj: Value, resource: Resource) -> Value {
-    if resource == Resource::WebhookEndpoint {
-        obj.as_object_mut().unwrap().remove("secret");
+    match resource {
+        Resource::WebhookEndpoint => {
+            obj.as_object_mut().unwrap().remove("secret");
+        }
+        Resource::PaymentMethod => {
+            let fields = obj.as_object_mut().unwrap();
+            fields.remove("detached");
+            fields.remove("declines");
+        }
+        _ => (),
     }
     obj
 }
@@ -137,8 +145,11 @@ impl Delivery {
         if endpoints.is_empty() {
             return;
         }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
         let sink = sink.clone();
-        tokio::spawn(async move {
+        runtime.spawn(async move {
             let _permit = permit;
             for event in events {
                 let payload = event.to_string();

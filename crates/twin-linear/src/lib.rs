@@ -16,11 +16,13 @@ use axum::{
 use serde_json::{Value, json};
 use twingym_core::{CoreError, InvariantSpec, ResourceSpec, Twin, World};
 
-use model::{COMMENTS, CYCLES, ISSUES, LABELS, PROJECTS, STATES, TEAMS};
+use model::{COMMENTS, CYCLES, ISSUES, LABELS, PROJECTS, STATES, TEAMS, USERS};
 use mutation::Mutation;
 use query::Query;
 
 pub struct LinearTwin;
+
+const GRAPHQL_OPERATION: &str = "POST /graphql";
 
 #[derive(Clone)]
 struct Api {
@@ -50,6 +52,7 @@ impl Twin for LinearTwin {
             (CYCLES, "lin_cycle", "Cycles"),
             (LABELS, "lin_label", "Issue Labels"),
             (COMMENTS, "lin_comment", "Comments"),
+            (USERS, "lin_user", "Users"),
         ]
         .into_iter()
         .map(|(table, prefix, label)| ResourceSpec {
@@ -59,6 +62,9 @@ impl Twin for LinearTwin {
             extra_columns_sql: String::new(),
         })
         .collect()
+    }
+    fn chaos_operations(&self) -> Vec<&'static str> {
+        vec![GRAPHQL_OPERATION]
     }
     fn fixtures(&self) -> Vec<&'static str> {
         vec!["engineering_sprint"]

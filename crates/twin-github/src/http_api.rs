@@ -1,4 +1,4 @@
-use crate::{checks, issues, model::*, pulls};
+use crate::{branches, checks, issues, model::*, pulls};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -14,6 +14,10 @@ use twingym_core::{CoreError, World};
 
 const DOCS: &str = "https://docs.github.com/rest";
 const API_VERSION: &str = "2022-11-28";
+pub const CREATE_ISSUE: &str = "POST /repos/{owner}/{repo}/issues";
+pub const CREATE_COMMENT: &str = "POST /repos/{owner}/{repo}/issues/{number}/comments";
+pub const CREATE_PULL: &str = "POST /repos/{owner}/{repo}/pulls";
+pub const MERGE_PULL: &str = "PUT /repos/{owner}/{repo}/pulls/{number}/merge";
 pub type Result<T> = std::result::Result<T, ApiError>;
 
 #[derive(Debug)]
@@ -68,70 +72,79 @@ pub fn router(world: Arc<World>) -> Router {
             "/health",
             get(|| async { Json(json!({"service": "github"})) }),
         )
+        .route("/user", get(|| async { Json(user_profile()) }))
         .route(
             "/user/repos",
-            post(endpoint("create_repo", |cx| {
+            post(endpoint(None, |cx| {
                 Ok(created(create_repo(cx.world, &cx.body)?))
             })),
         )
+        .route("/search/issues", get(endpoint(None, issues::search)))
         .route(
             "/repos/{owner}/{repo}",
-            get(endpoint("get_repo", issues::get_repo)),
+            get(endpoint(None, issues::get_repo)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/branches",
+            get(endpoint(None, branches::list)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/branches/{branch}",
+            get(endpoint(None, branches::get_branch)),
         )
         .route(
             "/repos/{owner}/{repo}/issues",
-            get(endpoint("list_issues", issues::list))
-                .post(endpoint("create_issue", issues::create)),
+            get(endpoint(None, issues::list)).post(endpoint(Some(CREATE_ISSUE), issues::create)),
         )
         .route(
             "/repos/{owner}/{repo}/issues/{number}",
-            get(endpoint("get_issue", issues::get_issue))
-                .patch(endpoint("update_issue", issues::update)),
+            get(endpoint(None, issues::get_issue)).patch(endpoint(None, issues::update)),
         )
         .route(
             "/repos/{owner}/{repo}/issues/{number}/comments",
-            get(endpoint("list_issue_comments", issues::list_comments))
-                .post(endpoint("create_issue_comment", issues::create_comment)),
+            get(endpoint(None, issues::list_comments))
+                .post(endpoint(Some(CREATE_COMMENT), issues::create_comment)),
         )
         .route(
             "/repos/{owner}/{repo}/issues/comments/{id}",
-            axum::routing::patch(endpoint("update_issue_comment", issues::update_comment))
-                .delete(endpoint("delete_issue_comment", issues::delete_comment)),
+            axum::routing::patch(endpoint(None, issues::update_comment))
+                .delete(endpoint(None, issues::delete_comment)),
         )
         .route(
             "/repos/{owner}/{repo}/labels",
-            get(endpoint("list_labels", issues::list_labels))
-                .post(endpoint("create_label", issues::create_label)),
+            get(endpoint(None, issues::list_labels)).post(endpoint(None, issues::create_label)),
         )
         .route(
             "/repos/{owner}/{repo}/pulls",
-            get(endpoint("list_pulls", pulls::list)).post(endpoint("create_pull", pulls::create)),
+            get(endpoint(None, pulls::list)).post(endpoint(Some(CREATE_PULL), pulls::create)),
         )
         .route(
             "/repos/{owner}/{repo}/pulls/{number}",
-            get(endpoint("get_pull", pulls::get_pull))
-                .patch(endpoint("update_pull", pulls::update)),
+            get(endpoint(None, pulls::get_pull)).patch(endpoint(None, pulls::update)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{number}/files",
+            get(endpoint(None, pulls::files)),
         )
         .route(
             "/repos/{owner}/{repo}/pulls/{number}/merge",
-            axum::routing::put(endpoint("merge_pull", pulls::merge)),
+            get(endpoint(None, pulls::merge_status)).put(endpoint(Some(MERGE_PULL), pulls::merge)),
         )
         .route(
             "/repos/{owner}/{repo}/pulls/{number}/reviews",
-            get(endpoint("list_reviews", pulls::list_reviews))
-                .post(endpoint("create_review", pulls::create_review)),
+            get(endpoint(None, pulls::list_reviews)).post(endpoint(None, pulls::create_review)),
         )
         .route(
             "/repos/{owner}/{repo}/check-runs",
-            post(endpoint("create_check_run", checks::create)),
+            post(endpoint(None, checks::create)),
         )
         .route(
             "/repos/{owner}/{repo}/check-runs/{id}",
-            axum::routing::patch(endpoint("update_check_run", checks::update)),
+            axum::routing::patch(endpoint(None, checks::update)),
         )
         .route(
             "/repos/{owner}/{repo}/commits/{reference}/check-runs",
-            get(endpoint("list_check_runs", checks::list)),
+            get(endpoint(None, checks::list)),
         )
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(|| async {
@@ -159,7 +172,7 @@ async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> 
     let auth = authenticated(req.headers());
     let limit = if auth { "5000" } else { "60" };
     let read = matches!(*req.method(), Method::GET | Method::HEAD);
-    let denied = !read && !auth;
+    let denied = (!read || req.uri().path() == "/user") && !auth;
     let limited = !denied && world.should_rate_limit("github");
     let mut response = if denied {
         ApiError::new(StatusCode::UNAUTHORIZED, "Requires authentication").into_response()
@@ -218,7 +231,7 @@ type PathResult = std::result::Result<Path<HashMap<String, String>>, PathRejecti
 type EndpointFuture = std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send>>;
 
 fn endpoint(
-    operation: &'static str,
+    operation: Option<&'static str>,
     handler: Endpoint,
 ) -> impl Fn(State<Arc<World>>, PathResult, Request) -> EndpointFuture + Clone {
     move |State(world), path, req| {
@@ -265,7 +278,7 @@ fn endpoint(
                 let _guard = world.lock_op();
                 let cx = Context::new(&world, &params, &uri, authority.as_ref(), body)?;
                 let response = handler(&cx)?;
-                if write && world.should_fail_after_commit("github", operation) {
+                if operation.is_some_and(|key| world.should_fail_after_commit("github", key)) {
                     let mut err =
                         ApiError::new(StatusCode::BAD_GATEWAY, "Bad Gateway").into_response();
                     err.extensions_mut().insert(FaultTag("fail_after_commit"));
@@ -331,6 +344,13 @@ impl<'a> Context<'a> {
         Repo::get(self.world, self.param("owner")?, self.param("repo")?)
     }
 
+    pub fn emit(&self, repo: &Repo, event: &str, mut payload: Value) -> Result<()> {
+        payload["repository"] = repo.data.clone();
+        payload["sender"] = user(LOGIN);
+        self.world.emit_webhook("github", event, &payload)?;
+        Ok(())
+    }
+
     pub fn param(&self, key: &str) -> Result<&str> {
         self.params
             .get(key)
@@ -358,6 +378,23 @@ impl<'a> Context<'a> {
     }
 
     pub fn page(&self, values: Vec<Value>, envelope: Option<&str>) -> Result<Response> {
+        self.paginate(values, |total, items| match envelope {
+            Some(key) => json!({ "total_count": total, key: items }),
+            None => json!(items),
+        })
+    }
+
+    pub fn search_page(&self, values: Vec<Value>) -> Result<Response> {
+        self.paginate(values, |total, items| {
+            json!({ "total_count": total, "incomplete_results": false, "items": items })
+        })
+    }
+
+    fn paginate(
+        &self,
+        values: Vec<Value>,
+        format: impl FnOnce(usize, Vec<Value>) -> Value,
+    ) -> Result<Response> {
         let parse = |key, default| {
             self.query(key).map_or(Ok(default), |v| {
                 v.parse::<usize>()
@@ -372,11 +409,7 @@ impl<'a> Context<'a> {
         let last = total.div_ceil(per_page);
         let start = (page - 1).saturating_mul(per_page);
         let items: Vec<_> = values.into_iter().skip(start).take(per_page).collect();
-        let mut response = if let Some(key) = envelope {
-            Json(json!({ "total_count": total, key: items })).into_response()
-        } else {
-            Json(items).into_response()
-        };
+        let mut response = ok(format(total, items));
         let mut links = Vec::new();
         let mut add = |n: usize, rel: &str| {
             let mut link = self.url.clone();

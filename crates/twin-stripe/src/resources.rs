@@ -1,5 +1,5 @@
 use crate::{
-    Resource, billing, payments, webhook,
+    Resource, billing, disputes, payment_methods, payments, webhook,
     wire::{Context, Error, Result, fields, flag, integer, metadata, required, text},
 };
 use serde_json::{Value, json};
@@ -26,6 +26,12 @@ pub(crate) fn list(ctx: &Context<'_>, resource: Resource, params: &Value) -> Res
             )
         }
         Resource::Refund => (&["charge", "payment_intent"][..], None, None),
+        Resource::Dispute => (
+            &["charge", "payment_intent"][..],
+            None,
+            text(params, "status")?,
+        ),
+        Resource::PaymentMethod => (&["customer", "type"][..], None, None),
         Resource::Event => (&["type"][..], None, None),
         Resource::WebhookEndpoint => (&[][..], None, None),
     };
@@ -133,10 +139,13 @@ pub(crate) fn customer(ctx: &mut Context<'_>, id: Option<&str>, params: &Value) 
         obj["invoice_settings"]["default_payment_method"] = json!(if payment_method.is_empty() {
             None
         } else {
-            Some(payments::payment_method(
+            payment_methods::for_customer(
+                ctx,
                 payment_method,
                 "invoice_settings[default_payment_method]",
-            )?)
+                &obj["id"],
+            )?;
+            Some(payment_method)
         });
     }
     ctx.save(Resource::Customer, &obj)?;
@@ -299,19 +308,35 @@ pub(crate) fn seed_ecommerce(world: &World) -> std::result::Result<Value, CoreEr
             json!({"email":format!("customer{number:02}@example.com"),
             "name":format!("Customer {number:02}"), "currency":"usd", "metadata":{"fixture":"ecommerce_dispute"}}),
         );
+        let method = payment_methods::card_object(world, &customer["id"]);
+        customer["invoice_settings"]["default_payment_method"] = method["id"].clone();
         Resource::Customer.put(world, &customer)?;
+        Resource::PaymentMethod.put(world, &method)?;
         let mut intent = payments::intent_object(world, 4500, "usd");
         fields(
             &mut intent,
-            json!({"customer":customer["id"],"payment_method":"pm_card_visa","status":"succeeded","amount_received":4500}),
+            json!({"customer":customer["id"],"payment_method":method["id"],"status":"succeeded","amount_received":4500}),
         );
-        let charge = payments::charge_object(world, &intent, 4500, true);
+        let mut charge = payments::charge_object(world, &intent, 4500, true);
+        if let Some((reason, status)) = match number {
+            1 => Some(("fraudulent", "needs_response")),
+            2 => Some(("product_not_received", "needs_response")),
+            3 => Some(("duplicate", "under_review")),
+            _ => None,
+        } {
+            charge["disputed"] = json!(true);
+            let dispute = disputes::fixture_dispute(world, &charge, reason, status);
+            Resource::Dispute.put(world, &dispute)?;
+        }
         intent["latest_charge"] = charge["id"].clone();
         Resource::PaymentIntent.put(world, &intent)?;
         Resource::Charge.put(world, &charge)?;
         let mut sub = billing::subscription_object(world, &customer["id"], "usd", "active");
+        sub["default_payment_method"] = method["id"].clone();
         sub["items"]["data"] = json!([billing::subscription_item(world, &sub, &price, 1)]);
         Resource::Subscription.put(world, &sub)?;
     }
-    Ok(json!({"fixture":"ecommerce_dispute","customers":20,"charges":20,"subscriptions":20}))
+    Ok(
+        json!({"fixture":"ecommerce_dispute","customers":20,"charges":20,"subscriptions":20,"disputes":3,"payment_methods":20}),
+    )
 }

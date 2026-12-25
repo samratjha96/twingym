@@ -14,6 +14,8 @@ pub(crate) const PROJECTS: &str = "linear_projects";
 pub(crate) const CYCLES: &str = "linear_cycles";
 pub(crate) const LABELS: &str = "linear_issue_labels";
 pub(crate) const COMMENTS: &str = "linear_comments";
+pub(crate) const USERS: &str = "linear_users";
+pub(crate) const VIEWER_ID: &str = "1e110000-0000-4000-8000-000000000001";
 
 pub(crate) fn world<'a>(ctx: &'a Context<'_>) -> &'a World {
     ctx.data_unchecked::<Arc<World>>()
@@ -106,25 +108,36 @@ pub(crate) fn id(world: &World) -> String {
     )
 }
 
-#[derive(SimpleObject)]
+#[derive(Clone, SimpleObject, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct User {
-    id: String,
-    name: String,
-    display_name: String,
-    email: String,
-    active: bool,
-    admin: bool,
+    pub id: String,
+    pub name: String,
+    pub display_name: String,
+    pub email: String,
+    pub active: bool,
+    pub admin: bool,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
-pub(crate) fn viewer() -> User {
+pub(crate) fn default_viewer(stamped: String) -> User {
     User {
-        id: "1e110000-0000-4000-8000-000000000001".into(),
+        id: VIEWER_ID.into(),
         name: "Alex Morgan".into(),
         display_name: "alex".into(),
         email: "alex@example.com".into(),
         active: true,
         admin: true,
+        created_at: stamped.clone(),
+        updated_at: stamped,
     }
+}
+
+pub(crate) fn viewer(world: &World) -> Result<User> {
+    Ok(get(world, USERS, VIEWER_ID)
+        .map_err(storage_error)?
+        .unwrap_or_else(|| default_viewer(timestamp(world.now()))))
 }
 
 #[derive(Clone, SimpleObject, Serialize, Deserialize)]
@@ -316,8 +329,8 @@ impl Comment {
         required(world(ctx), ISSUES, &self.issue_id, "Issue")
     }
 
-    async fn user(&self) -> User {
-        viewer()
+    async fn user(&self, ctx: &Context<'_>) -> Result<User> {
+        viewer(world(ctx))
     }
 }
 
@@ -331,6 +344,8 @@ pub(crate) struct Issue {
     pub title: String,
     pub description: Option<String>,
     pub priority: i32,
+    pub estimate: Option<i32>,
+    pub due_date: Option<String>,
     pub url: String,
     pub created_at: String,
     pub updated_at: String,
@@ -344,6 +359,8 @@ pub(crate) struct Issue {
     pub project_id: Option<String>,
     #[graphql(skip)]
     pub cycle_id: Option<String>,
+    #[graphql(skip)]
+    pub assignee_id: Option<String>,
 }
 
 #[ComplexObject]
@@ -354,6 +371,13 @@ impl Issue {
 
     async fn state(&self, ctx: &Context<'_>) -> Result<WorkflowState> {
         required(world(ctx), STATES, &self.state_id, "Workflow state")
+    }
+
+    async fn assignee(&self, ctx: &Context<'_>) -> Result<Option<User>> {
+        self.assignee_id
+            .as_ref()
+            .map(|id| required(world(ctx), USERS, id, "Assignee"))
+            .transpose()
     }
 
     async fn cycle(&self, ctx: &Context<'_>) -> Result<Option<Cycle>> {
@@ -407,8 +431,8 @@ impl Issue {
         )
     }
 
-    async fn creator(&self) -> User {
-        viewer()
+    async fn creator(&self, ctx: &Context<'_>) -> Result<User> {
+        viewer(world(ctx))
     }
 
     async fn priority_label(&self) -> &'static str {

@@ -1,17 +1,10 @@
 use crate::{
-    Resource, billing,
+    Resource, billing, payment_methods,
     resources::currency,
     wire::{Context, Error, Result, fields, flag, integer, metadata, required, text},
 };
 use serde_json::{Value, json};
 use twingym_core::World;
-
-pub(crate) fn payment_method<'a>(id: &'a str, param: &str) -> Result<&'a str> {
-    match id {
-        "pm_card_visa" | "pm_card_chargeDeclined" => Ok(id),
-        _ => Err(Error::not_found("payment_method", id, Some(param))),
-    }
-}
 
 pub(crate) fn intent_object(world: &World, amount: i64, currency: &str) -> Value {
     let mut obj = Resource::PaymentIntent.object(world);
@@ -56,7 +49,7 @@ pub(crate) fn create_intent(ctx: &mut Context<'_>, params: &Value) -> Result {
     }
     let supplied_pm = text(params, "payment_method")?;
     if let Some(id) = supplied_pm {
-        payment_method(id, "payment_method")?;
+        payment_methods::for_customer(ctx, id, "payment_method", &json!(customer))?;
     }
     let confirm_now = flag(params, "confirm")?.unwrap_or(false);
     if confirm_now && supplied_pm.is_none() {
@@ -125,7 +118,7 @@ pub(crate) fn confirm(ctx: &mut Context<'_>, id: &str, params: &Value) -> Result
     let method = text(params, "payment_method")?
         .or_else(|| obj["payment_method"].as_str())
         .ok_or_else(|| Error::missing("payment_method"))?;
-    let method = payment_method(method, "payment_method")?.to_owned();
+    let method = method.to_owned();
     confirm_object(ctx, obj, &method)
 }
 
@@ -143,10 +136,22 @@ fn unexpected_state(action: &str, obj: &Value) -> Error {
 fn confirm_object(ctx: &mut Context<'_>, mut obj: Value, method: &str) -> Result {
     let amount = obj["amount"].as_i64().unwrap();
     let invoice = billing::invoice_for_payment(ctx, &obj, amount)?;
-    obj["payment_method"] = json!(method);
-    let declined = method == "pm_card_chargeDeclined";
+    let method = payment_methods::for_customer(ctx, method, "payment_method", &obj["customer"])?;
+    obj["payment_method"] = method["id"].clone();
+    let declined = payment_methods::will_decline(&method);
     let captured = !declined && obj["capture_method"] != "manual";
     let mut charge = charge_object(ctx.world, &obj, amount, captured);
+    charge["billing_details"] = method["billing_details"].clone();
+    for field in [
+        "brand",
+        "last4",
+        "funding",
+        "country",
+        "exp_month",
+        "exp_year",
+    ] {
+        charge["payment_method_details"]["card"][field] = method["card"][field].clone();
+    }
     obj["latest_charge"] = charge["id"].clone();
     if declined {
         fields(

@@ -14,6 +14,32 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
     }
     let now = world.now();
     let stamped = timestamp(now);
+    let users = [
+        default_viewer(stamped.clone()),
+        User {
+            id: id(world),
+            name: "Maya Chen".into(),
+            display_name: "maya".into(),
+            email: "maya@example.com".into(),
+            active: true,
+            admin: false,
+            created_at: stamped.clone(),
+            updated_at: stamped.clone(),
+        },
+        User {
+            id: id(world),
+            name: "Jordan Patel".into(),
+            display_name: "jordan".into(),
+            email: "jordan@example.com".into(),
+            active: true,
+            admin: false,
+            created_at: stamped.clone(),
+            updated_at: stamped.clone(),
+        },
+    ];
+    for user in &users {
+        put(world, USERS, &user.id, user)?;
+    }
     let team = Team {
         id: id(world),
         key: "ENG".into(),
@@ -98,6 +124,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             2,
             0,
             "Support has two reports from admins who clicked resend after a timeout.",
+            Some((1, 3, 4)),
         ),
         (
             "Add a release checklist to the deploy runbook",
@@ -106,6 +133,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             3,
             1,
             "Include the status page update in the checklist.",
+            Some((0, 2, 6)),
         ),
         (
             "Alert on queue consumer lag",
@@ -114,6 +142,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             2,
             2,
             "The staging dashboard now has a baseline for weekday traffic.",
+            Some((2, 5, 3)),
         ),
         (
             "Restore focus after closing workspace settings",
@@ -122,6 +151,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             3,
             0,
             "Verified the fix using the keyboard-only navigation test.",
+            Some((1, 2, 0)),
         ),
         (
             "Collect timings from the initial sync",
@@ -130,6 +160,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             4,
             1,
             "The trace should omit customer identifiers.",
+            None,
         ),
         (
             "Fix stale workspace switcher after rename",
@@ -138,6 +169,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             3,
             0,
             "I reproduced this with two workspaces and the settings tab still open.",
+            Some((1, 3, 7)),
         ),
         (
             "Exercise the database restore runbook",
@@ -146,6 +178,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             2,
             2,
             "Ops has an isolated staging instance ready for the rehearsal.",
+            Some((2, 5, 9)),
         ),
         (
             "Retire the legacy onboarding banner",
@@ -154,6 +187,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             0,
             1,
             "Closing because the banner is still needed for existing workspaces.",
+            None,
         ),
         (
             "Document how to rotate webhook credentials",
@@ -162,6 +196,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             3,
             2,
             "The runbook was tested on a staging workspace.",
+            Some((0, 2, 1)),
         ),
         (
             "Reduce noise in failed import summaries",
@@ -170,10 +205,21 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             4,
             1,
             "Use the failed import fixture from the support handoff.",
+            None,
         ),
     ];
-    for (idx, (title, description, state, priority, label, body)) in entries.into_iter().enumerate()
+    for (idx, (title, description, state, priority, label, body, plan)) in
+        entries.into_iter().enumerate()
     {
+        let (assignee_id, estimate, due_date) = match plan {
+            Some((assignee, estimate, days)) => (
+                Some(users[assignee].id.clone()),
+                Some(estimate),
+                chrono::DateTime::from_timestamp(now.saturating_add(days * 86_400), 0)
+                    .map(|due| due.date_naive().to_string()),
+            ),
+            None => (None, None, None),
+        };
         let number = idx as i32 + 1;
         let identifier = format!("ENG-{number}");
         let issue = Issue {
@@ -189,8 +235,11 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
             team_id: team.id.clone(),
             state_id: state_ids[state].clone(),
             label_ids: vec![label_ids[label].clone()],
-            project_id: Some(project.id.clone()),
+            project_id: (number != 10).then(|| project.id.clone()),
             cycle_id: (state != 0).then(|| cycle.id.clone()),
+            assignee_id,
+            estimate,
+            due_date,
         };
         put(world, ISSUES, &issue.id, &issue)?;
         let comment = Comment {

@@ -1,4 +1,6 @@
 mod billing;
+mod disputes;
+mod payment_methods;
 mod payments;
 mod resources;
 mod webhook;
@@ -19,6 +21,8 @@ enum Resource {
     PaymentIntent,
     Charge,
     Refund,
+    Dispute,
+    PaymentMethod,
     Subscription,
     Invoice,
     Event,
@@ -26,13 +30,15 @@ enum Resource {
 }
 
 impl Resource {
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 12] = [
         Self::Customer,
         Self::Product,
         Self::Price,
         Self::PaymentIntent,
         Self::Charge,
         Self::Refund,
+        Self::Dispute,
+        Self::PaymentMethod,
         Self::Subscription,
         Self::Invoice,
         Self::Event,
@@ -52,6 +58,13 @@ impl Resource {
             ),
             Self::Charge => ("charges", "charge", "ch", "stripe_charges"),
             Self::Refund => ("refunds", "refund", "re", "stripe_refunds"),
+            Self::Dispute => ("disputes", "dispute", "dp", "stripe_disputes"),
+            Self::PaymentMethod => (
+                "payment_methods",
+                "payment_method",
+                "pm",
+                "stripe_payment_methods",
+            ),
             Self::Subscription => (
                 "subscriptions",
                 "subscription",
@@ -133,7 +146,31 @@ impl Twin for StripeTwin {
                       WHERE ticket_id IS NOT NULL AND ticket_id <> ''
                       GROUP BY ticket_id HAVING COUNT(*) > 1".into(),
             },
+            InvariantSpec {
+                name: "dispute_has_charge".into(),
+                description: "Every dispute must reference an existing charge".into(),
+                sql: "SELECT d.id AS dispute_id, json_extract(d.data, '$.charge') AS charge_id
+                      FROM stripe_disputes d LEFT JOIN stripe_charges c
+                      ON c.id = json_extract(d.data, '$.charge') WHERE c.id IS NULL".into(),
+            },
         ]
+    }
+
+    fn chaos_operations(&self) -> Vec<&'static str> {
+        wire::CHAOS_OPERATIONS.to_vec()
+    }
+
+    fn on_clock_advance(
+        &self,
+        world: &World,
+        prev_time: i64,
+        new_time: i64,
+    ) -> Result<(), CoreError> {
+        // Core holds the world operation lock throughout the clock hook.
+        if new_time > prev_time {
+            billing::advance_clock(world, new_time)?;
+        }
+        Ok(())
     }
 
     fn fixtures(&self) -> Vec<&'static str> {
