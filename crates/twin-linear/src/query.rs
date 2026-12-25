@@ -1,0 +1,468 @@
+use async_graphql::{
+    Context, Enum, InputObject, Object, OutputType, Result,
+    connection::{Connection, Edge},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use std::collections::HashMap;
+
+use crate::model::*;
+
+const DEFAULT_PAGE_SIZE: i32 = 50;
+const MAX_PAGE_SIZE: i32 = 250;
+
+pub(crate) fn page_cost(first: Option<i32>, last: Option<i32>, child_complexity: usize) -> usize {
+    let size = match (first, last) {
+        (Some(first), Some(last)) => first.min(last),
+        (Some(size), None) | (None, Some(size)) => size,
+        (None, None) => DEFAULT_PAGE_SIZE,
+    };
+    // An empty page still visits the resolver and reads the connection metadata.
+    1 + size.clamp(1, MAX_PAGE_SIZE) as usize * child_complexity
+}
+
+pub(crate) fn page<T: OutputType>(
+    items: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> String,
+    first: Option<i32>,
+    after: Option<String>,
+    last: Option<i32>,
+    before: Option<String>,
+) -> Result<Connection<String, T>> {
+    if first.is_some_and(|n| !(0..=MAX_PAGE_SIZE).contains(&n))
+        || last.is_some_and(|n| !(0..=MAX_PAGE_SIZE).contains(&n))
+    {
+        return Err(gql_error(
+            "BAD_USER_INPUT",
+            "first and last must be between 0 and 250",
+        ));
+    }
+    let decode = |cursor: String| {
+        cursor
+            .strip_prefix("lin:")
+            .and_then(|token| URL_SAFE_NO_PAD.decode(token).ok())
+            .and_then(|value| String::from_utf8(value).ok())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| gql_error("BAD_USER_INPUT", "Invalid pagination cursor"))
+    };
+    let after = after.map(decode).transpose()?;
+    let before = before.map(decode).transpose()?;
+    let mut items: Vec<_> = items.into_iter().map(|item| (key(&item), item)).collect();
+    items.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let start = after.map_or(0, |cursor| items.partition_point(|(key, _)| key >= &cursor));
+    let end = before
+        .map_or(items.len(), |cursor| {
+            items.partition_point(|(key, _)| key > &cursor)
+        })
+        .max(start);
+    let limit = first.or_else(|| last.is_none().then_some(DEFAULT_PAGE_SIZE));
+    let stop = limit.map_or(end, |size| end.min(start + size as usize));
+    let begin = last.map_or(start, |size| start.max(stop.saturating_sub(size as usize)));
+    let mut connection = Connection::new(begin > 0, stop < items.len());
+    connection.edges.extend(
+        items
+            .into_iter()
+            .skip(begin)
+            .take(stop - begin)
+            .map(|(key, node)| Edge::new(format!("lin:{}", URL_SAFE_NO_PAD.encode(key)), node)),
+    );
+    Ok(connection)
+}
+
+#[derive(Clone, Copy, Default, Enum, Eq, PartialEq)]
+pub(crate) enum PaginationOrderBy {
+    #[default]
+    #[graphql(name = "createdAt")]
+    CreatedAt,
+    #[graphql(name = "updatedAt")]
+    UpdatedAt,
+}
+
+impl PaginationOrderBy {
+    pub(crate) fn key(self, id: &str, created_at: &str, updated_at: &str) -> String {
+        let date = match self {
+            Self::CreatedAt => created_at,
+            Self::UpdatedAt => updated_at,
+        };
+        format!("{date}/{id}")
+    }
+}
+
+#[derive(InputObject)]
+struct StringComparator {
+    eq: Option<String>,
+    neq: Option<String>,
+    r#in: Option<Vec<String>>,
+    nin: Option<Vec<String>>,
+    eq_ignore_case: Option<String>,
+    contains: Option<String>,
+    contains_ignore_case: Option<String>,
+}
+
+impl StringComparator {
+    fn matches(&self, value: &str) -> bool {
+        self.eq.as_deref().is_none_or(|s| s == value)
+            && self.neq.as_deref().is_none_or(|s| s != value)
+            && self
+                .r#in
+                .as_ref()
+                .is_none_or(|terms| terms.iter().any(|s| s == value))
+            && self
+                .nin
+                .as_ref()
+                .is_none_or(|terms| terms.iter().all(|s| s != value))
+            && self
+                .eq_ignore_case
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case(value))
+            && self.contains.as_deref().is_none_or(|s| value.contains(s))
+            && self
+                .contains_ignore_case
+                .as_deref()
+                .is_none_or(|s| value.to_lowercase().contains(&s.to_lowercase()))
+    }
+}
+
+#[derive(InputObject)]
+struct NumberComparator {
+    eq: Option<f64>,
+    neq: Option<f64>,
+    r#in: Option<Vec<f64>>,
+    nin: Option<Vec<f64>>,
+    gt: Option<f64>,
+    gte: Option<f64>,
+    lt: Option<f64>,
+    lte: Option<f64>,
+}
+
+impl NumberComparator {
+    fn matches(&self, value: f64) -> bool {
+        self.eq.is_none_or(|n| n == value)
+            && self.neq.is_none_or(|n| n != value)
+            && self.r#in.as_ref().is_none_or(|ns| ns.contains(&value))
+            && self.nin.as_ref().is_none_or(|ns| !ns.contains(&value))
+            && self.gt.is_none_or(|n| value > n)
+            && self.gte.is_none_or(|n| value >= n)
+            && self.lt.is_none_or(|n| value < n)
+            && self.lte.is_none_or(|n| value <= n)
+    }
+}
+
+fn matches(filter: &Option<StringComparator>, value: &str) -> bool {
+    filter.as_ref().is_none_or(|filter| filter.matches(value))
+}
+
+#[derive(InputObject)]
+struct TeamFilter {
+    id: Option<StringComparator>,
+    key: Option<StringComparator>,
+    name: Option<StringComparator>,
+}
+
+impl TeamFilter {
+    fn matches(&self, team: &Team) -> bool {
+        matches(&self.id, &team.id)
+            && matches(&self.key, &team.key)
+            && matches(&self.name, &team.name)
+    }
+}
+
+#[derive(InputObject)]
+struct WorkflowStateFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+    r#type: Option<StringComparator>,
+    team: Option<TeamFilter>,
+}
+
+impl WorkflowStateFilter {
+    fn matches(&self, state: &WorkflowState, teams: &HashMap<String, Team>) -> bool {
+        matches(&self.id, &state.id)
+            && matches(&self.name, &state.name)
+            && matches(&self.r#type, &state.r#type)
+            && self.team.as_ref().is_none_or(|filter| {
+                teams
+                    .get(&state.team_id)
+                    .is_some_and(|team| filter.matches(team))
+            })
+    }
+}
+
+#[derive(InputObject)]
+struct IssueLabelFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+}
+
+impl IssueLabelFilter {
+    fn matches(&self, label: &IssueLabel) -> bool {
+        matches(&self.id, &label.id) && matches(&self.name, &label.name)
+    }
+}
+
+#[derive(InputObject)]
+struct IssueLabelCollectionFilter {
+    id: Option<StringComparator>,
+    name: Option<StringComparator>,
+    some: Option<IssueLabelFilter>,
+    every: Option<IssueLabelFilter>,
+}
+
+#[derive(InputObject)]
+pub(crate) struct IssueFilter {
+    id: Option<StringComparator>,
+    identifier: Option<StringComparator>,
+    title: Option<StringComparator>,
+    team: Option<TeamFilter>,
+    state: Option<WorkflowStateFilter>,
+    priority: Option<NumberComparator>,
+    labels: Option<IssueLabelCollectionFilter>,
+    and: Option<Vec<IssueFilter>>,
+    or: Option<Vec<IssueFilter>>,
+}
+
+#[derive(Default)]
+struct FilterData {
+    teams: HashMap<String, Team>,
+    states: HashMap<String, WorkflowState>,
+    labels: HashMap<String, IssueLabel>,
+}
+
+impl IssueFilter {
+    fn matches(&self, issue: &Issue, data: &FilterData) -> bool {
+        matches(&self.id, &issue.id)
+            && matches(&self.identifier, &issue.identifier)
+            && matches(&self.title, &issue.title)
+            && self.team.as_ref().is_none_or(|filter| {
+                data.teams
+                    .get(&issue.team_id)
+                    .is_some_and(|team| filter.matches(team))
+            })
+            && self.state.as_ref().is_none_or(|filter| {
+                data.states
+                    .get(&issue.state_id)
+                    .is_some_and(|state| filter.matches(state, &data.teams))
+            })
+            && self
+                .priority
+                .as_ref()
+                .is_none_or(|filter| filter.matches(issue.priority.into()))
+            && self.labels.as_ref().is_none_or(|filter| {
+                let mut labels = issue.label_ids.iter().filter_map(|id| data.labels.get(id));
+                (filter.id.is_none() && filter.name.is_none()
+                    || labels.clone().any(|label| {
+                        matches(&filter.id, &label.id) && matches(&filter.name, &label.name)
+                    }))
+                    && filter
+                        .some
+                        .as_ref()
+                        .is_none_or(|sub| labels.clone().any(|label| sub.matches(label)))
+                    && filter
+                        .every
+                        .as_ref()
+                        .is_none_or(|sub| labels.all(|label| sub.matches(label)))
+            })
+            && self
+                .and
+                .as_ref()
+                .is_none_or(|filters| filters.iter().all(|filter| filter.matches(issue, data)))
+            && self
+                .or
+                .as_ref()
+                .is_none_or(|filters| filters.iter().any(|filter| filter.matches(issue, data)))
+    }
+}
+
+fn teams(world: &twingym_core::World) -> Result<HashMap<String, Team>> {
+    Ok(list::<Team>(world, TEAMS)
+        .map_err(storage_error)?
+        .into_iter()
+        .map(|node| (node.id.clone(), node))
+        .collect())
+}
+
+pub(crate) struct Query;
+
+#[Object]
+impl Query {
+    async fn viewer(&self) -> User {
+        viewer()
+    }
+
+    async fn team(&self, ctx: &Context<'_>, id: String) -> Result<Team> {
+        find_team(world(ctx), &id)
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn teams(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+        filter: Option<TeamFilter>,
+    ) -> Result<Connection<String, Team>> {
+        let items = list::<Team>(world(ctx), TEAMS).map_err(storage_error)?;
+        let order = order_by.unwrap_or_default();
+        page(
+            items
+                .into_iter()
+                .filter(|node| filter.as_ref().is_none_or(|filter| filter.matches(node))),
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn workflow_states(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+        filter: Option<WorkflowStateFilter>,
+    ) -> Result<Connection<String, WorkflowState>> {
+        let world = world(ctx);
+        let teams = if filter.as_ref().is_some_and(|filter| filter.team.is_some()) {
+            teams(world)?
+        } else {
+            HashMap::new()
+        };
+        let items = list::<WorkflowState>(world, STATES).map_err(storage_error)?;
+        let order = order_by.unwrap_or_default();
+        page(
+            items.into_iter().filter(|node| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(node, &teams))
+            }),
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn projects(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+    ) -> Result<Connection<String, Project>> {
+        let order = order_by.unwrap_or_default();
+        page(
+            list::<Project>(world(ctx), PROJECTS).map_err(storage_error)?,
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn cycles(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+    ) -> Result<Connection<String, Cycle>> {
+        let order = order_by.unwrap_or_default();
+        page(
+            list::<Cycle>(world(ctx), CYCLES).map_err(storage_error)?,
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn issue_labels(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+        filter: Option<IssueLabelFilter>,
+    ) -> Result<Connection<String, IssueLabel>> {
+        let items = list::<IssueLabel>(world(ctx), LABELS).map_err(storage_error)?;
+        let order = order_by.unwrap_or_default();
+        page(
+            items
+                .into_iter()
+                .filter(|node| filter.as_ref().is_none_or(|filter| filter.matches(node))),
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+
+    async fn issue(&self, ctx: &Context<'_>, id: String) -> Result<Issue> {
+        find_issue(world(ctx), &id)
+    }
+
+    #[graphql(complexity = "page_cost(first, last, child_complexity)")]
+    async fn issues(
+        &self,
+        ctx: &Context<'_>,
+        first: Option<i32>,
+        after: Option<String>,
+        last: Option<i32>,
+        before: Option<String>,
+        order_by: Option<PaginationOrderBy>,
+        filter: Option<IssueFilter>,
+    ) -> Result<Connection<String, Issue>> {
+        let world = world(ctx);
+        let data = if filter.is_some() {
+            FilterData {
+                teams: teams(world)?,
+                states: list::<WorkflowState>(world, STATES)
+                    .map_err(storage_error)?
+                    .into_iter()
+                    .map(|node| (node.id.clone(), node))
+                    .collect(),
+                labels: list::<IssueLabel>(world, LABELS)
+                    .map_err(storage_error)?
+                    .into_iter()
+                    .map(|node| (node.id.clone(), node))
+                    .collect(),
+            }
+        } else {
+            FilterData::default()
+        };
+        let order = order_by.unwrap_or_default();
+        let items = list::<Issue>(world, ISSUES).map_err(storage_error)?;
+        page(
+            items.into_iter().filter(|node| {
+                filter
+                    .as_ref()
+                    .is_none_or(|filter| filter.matches(node, &data))
+            }),
+            |node| order.key(&node.id, &node.created_at, &node.updated_at),
+            first,
+            after,
+            last,
+            before,
+        )
+    }
+}
