@@ -240,13 +240,19 @@ struct ChaosReq {
     config: ChaosConfig,
 }
 
-async fn set_chaos(State(state): State<ControlState>, Json(req): Json<ChaosReq>) -> Json<Value> {
-    let svc = req
-        .service
-        .or_else(|| state.twin_order.first().cloned())
-        .unwrap_or_else(|| "stripe".to_string());
+async fn set_chaos(State(state): State<ControlState>, Json(req): Json<ChaosReq>) -> Response {
+    let Some(svc) = req.service.or_else(|| state.twin_order.first().cloned()) else {
+        return (StatusCode::NOT_FOUND, Json(json!({"error": "no services"}))).into_response();
+    };
+    if !state.twins.contains_key(&svc) {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown service '{svc}'")})),
+        )
+            .into_response();
+    }
     state.world.set_chaos(&svc, req.config);
-    Json(json!({"ok": true, "service": svc}))
+    Json(json!({"ok": true, "service": svc})).into_response()
 }
 
 async fn check_invariants(
@@ -260,18 +266,23 @@ async fn check_invariants(
         None => state.twin_order.as_ref().clone(),
     };
     for name in names {
-        if let Some(twin) = state.twins.get(&name) {
-            match state.world.check_invariants(twin.as_ref()) {
-                Ok(res) => {
-                    all.insert(name, serde_json::to_value(res).unwrap_or(Value::Null));
-                }
-                Err(e) => {
-                    return (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({"error": e.to_string()})),
-                    )
-                        .into_response();
-                }
+        let Some(twin) = state.twins.get(&name) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("unknown service '{name}'")})),
+            )
+                .into_response();
+        };
+        match state.world.check_invariants(twin.as_ref()) {
+            Ok(res) => {
+                all.insert(name, serde_json::to_value(res).unwrap_or(Value::Null));
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error": e.to_string()})),
+                )
+                    .into_response();
             }
         }
     }
@@ -290,8 +301,18 @@ async fn export_pod(State(state): State<ControlState>) -> Response {
 }
 
 async fn import_pod(State(state): State<ControlState>, Json(pod): Json<WorldPod>) -> Response {
-    match state.world.import_pod(&pod) {
-        Ok(()) => Json(json!({"ok": true, "clock": state.world.now()})).into_response(),
-        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    let world = state.world.clone();
+    match tokio::task::spawn_blocking(move || world.import_pod(&pod)).await {
+        Ok(Ok(())) => Json(json!({"ok": true, "clock": state.world.now()})).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "pod import task failed"})),
+        )
+            .into_response(),
     }
 }

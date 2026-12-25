@@ -369,25 +369,20 @@ impl World {
     }
 
     pub fn import_pod(&self, pod: &WorldPod) -> Result<(), CoreError> {
+        let fresh = deserialize_pod_database(&pod.db_bytes)?;
+        let resources = self.inner.lock().unwrap().resources.clone();
+        validate_pod_database(&fresh, &resources)?;
+        self.install_pod(pod, fresh);
+        Ok(())
+    }
+
+    fn install_pod(&self, pod: &WorldPod, conn: Connection) {
+        let chaos = pod.chaos.clone();
         let mut guard = self.inner.lock().unwrap();
-        let mut fresh = Connection::open_in_memory()?;
-        let sz = pod.db_bytes.len();
-        if sz == 0 {
-            return Err(CoreError::InvalidArgument("empty pod database".to_string()));
-        }
-        let raw = unsafe { rusqlite::ffi::sqlite3_malloc64(sz as u64) } as *mut u8;
-        let ptr = std::ptr::NonNull::new(raw)
-            .ok_or_else(|| CoreError::InvalidArgument("sqlite3_malloc64 failed".to_string()))?;
-        unsafe {
-            std::ptr::copy_nonoverlapping(pod.db_bytes.as_ptr(), ptr.as_ptr(), sz);
-            let owned = rusqlite::serialize::OwnedData::from_raw_nonnull(ptr, sz);
-            fresh.deserialize(DatabaseName::Main, owned, false)?;
-        }
-        guard.conn = fresh;
+        guard.conn = conn;
         guard.clock = pod.clock;
         guard.id_counter = pod.id_counter;
-        guard.chaos = pod.chaos.clone();
-        Ok(())
+        guard.chaos = chaos;
     }
 
     pub fn snapshot(&self) -> Result<String, CoreError> {
@@ -409,7 +404,10 @@ impl World {
                 }
             })?
         };
-        self.import_pod(&pod)
+        // Snapshots are generated from the live database, not uploaded by clients.
+        let conn = deserialize_pod_database(&pod.db_bytes)?;
+        self.install_pod(&pod, conn);
+        Ok(())
     }
 
     pub fn list_snapshots(&self) -> Vec<String> {
@@ -436,6 +434,54 @@ impl World {
         replacement.snapshot_seq = live.snapshot_seq;
         std::mem::swap(&mut *live, &mut replacement);
     }
+}
+
+fn deserialize_pod_database(bytes: &[u8]) -> Result<Connection, CoreError> {
+    let size = bytes.len();
+    if size == 0 {
+        return Err(CoreError::InvalidArgument("empty pod database".to_string()));
+    }
+    let mut conn = Connection::open_in_memory()?;
+    conn.pragma_update(None, "trusted_schema", false)?;
+    let raw = unsafe { rusqlite::ffi::sqlite3_malloc64(size as u64) } as *mut u8;
+    let ptr = std::ptr::NonNull::new(raw)
+        .ok_or_else(|| CoreError::InvalidArgument("sqlite3_malloc64 failed".to_string()))?;
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), size);
+        let owned = rusqlite::serialize::OwnedData::from_raw_nonnull(ptr, size);
+        conn.deserialize(DatabaseName::Main, owned, false)?;
+    }
+    Ok(conn)
+}
+
+fn validate_pod_database(conn: &Connection, resources: &[ResourceSpec]) -> Result<(), CoreError> {
+    fn schema(conn: &Connection) -> rusqlite::Result<Vec<[Option<String>; 4]>> {
+        let mut stmt = conn.prepare(
+            "SELECT type, name, tbl_name, sql FROM main.sqlite_schema ORDER BY type, name",
+        )?;
+        stmt.query_map([], |row| {
+            Ok([row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?])
+        })?
+        .collect()
+    }
+
+    // Deserialization alone does not read the pages. Check the schema before
+    // trusting any imported objects, and then check table and index integrity.
+    let expected = Connection::open_in_memory()?;
+    init_schema(&expected, resources)?;
+    if schema(conn)? != schema(&expected)? {
+        return Err(CoreError::InvalidArgument(
+            "pod database schema does not match this world".to_string(),
+        ));
+    }
+    let integrity: String =
+        conn.query_row("PRAGMA main.integrity_check(1)", [], |row| row.get(0))?;
+    if integrity != "ok" {
+        return Err(CoreError::InvalidArgument(
+            "pod database failed SQLite integrity check".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn init_schema(conn: &Connection, resources: &[ResourceSpec]) -> Result<(), CoreError> {
@@ -658,5 +704,148 @@ mod tests {
         assert!(world.list("dummy_items").unwrap().is_empty());
         world.import_pod(&pod).unwrap();
         assert_eq!(world.get("dummy_items", &id).unwrap().unwrap()["v"], 1);
+    }
+
+    async fn control_request(
+        app: &axum::Router,
+        method: &str,
+        path: &str,
+        body: Value,
+    ) -> (axum::http::StatusCode, Value) {
+        use axum::body::{Body, to_bytes};
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn control_app() -> (axum::Router, Arc<World>) {
+        let twins: Vec<Arc<dyn Twin>> = vec![Arc::new(DummyTwin)];
+        let world = Arc::new(World::new(&twins).unwrap());
+        (crate::app::build_app(world.clone(), twins, None), world)
+    }
+
+    #[tokio::test]
+    async fn pod_import_rejects_bad_database_without_changing_world() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let (app, world) = control_app();
+        let path = "/_twin/log";
+        world
+            .record_request("dummy", "GET", "/items", 200, "req_1", false, None)
+            .unwrap();
+        let before = control_request(&app, "GET", path, Value::Null).await;
+        assert_eq!(before.0, StatusCode::OK);
+        assert_eq!(before.1["entries"][0]["request_id"], "req_1");
+        let (status, pod) = control_request(&app, "GET", "/_twin/pod/export", Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let incomplete = Connection::open_in_memory().unwrap();
+        incomplete
+            .execute_batch("CREATE TABLE unrelated (id INTEGER);")
+            .unwrap();
+        for db_bytes in [
+            json!([1, 2, 3]),
+            json!(incomplete.serialize(DatabaseName::Main).unwrap().to_vec()),
+        ] {
+            let mut bad = pod.clone();
+            bad["db_bytes"] = db_bytes;
+            bad["clock"] = json!(123);
+            let (status, body) = control_request(&app, "POST", "/_twin/pod/import", bad).await;
+            let after = control_request(&app, "GET", path, Value::Null).await;
+            assert_eq!(
+                (status, after),
+                (StatusCode::BAD_REQUEST, before.clone()),
+                "{body}"
+            );
+            assert_eq!(world.now(), DEFAULT_INITIAL_TIME);
+        }
+
+        world.advance_clock(60);
+        world
+            .record_request("dummy", "GET", "/items", 200, "req_2", false, None)
+            .unwrap();
+        assert_eq!(
+            control_request(&app, "POST", "/_twin/pod/import", pod).await,
+            (
+                StatusCode::OK,
+                json!({"ok": true, "clock": DEFAULT_INITIAL_TIME})
+            )
+        );
+        assert_eq!(
+            control_request(&app, "GET", path, Value::Null).await,
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn chaos_rejects_unknown_service() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let (app, world) = control_app();
+        let path = "/_twin/chaos";
+        for body in [
+            json!({"latency_ms": 10}),
+            json!({"service": "dummy", "latency_ms": 10}),
+        ] {
+            assert_eq!(
+                control_request(&app, "POST", path, body).await,
+                (StatusCode::OK, json!({"ok": true, "service": "dummy"}))
+            );
+            assert_eq!(world.chaos_latency_ms("dummy"), 10);
+        }
+        let unknown = json!({"service": "missing", "latency_ms": 10});
+        assert_eq!(
+            control_request(&app, "POST", path, unknown).await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "unknown service 'missing'"})
+            )
+        );
+        assert_eq!(world.chaos_latency_ms("missing"), 0);
+
+        let empty = crate::app::build_app(Arc::new(World::new(&[]).unwrap()), vec![], None);
+        assert_eq!(
+            control_request(&empty, "POST", path, json!({})).await,
+            (StatusCode::NOT_FOUND, json!({"error": "no services"}))
+        );
+    }
+
+    #[tokio::test]
+    async fn invariants_reject_unknown_service() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let (app, _) = control_app();
+        let path = "/_twin/invariants/check";
+        for body in [json!({}), json!({"service": "dummy"})] {
+            assert_eq!(
+                control_request(&app, "POST", path, body).await,
+                (StatusCode::OK, json!({"invariants": {"dummy": []}}))
+            );
+        }
+        assert_eq!(
+            control_request(&app, "POST", path, json!({"service": "missing"})).await,
+            (
+                StatusCode::NOT_FOUND,
+                json!({"error": "unknown service 'missing'"})
+            )
+        );
     }
 }
