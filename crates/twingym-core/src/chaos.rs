@@ -60,16 +60,16 @@ impl ChaosState {
     }
 
     pub fn should_fail_after_commit(&mut self, operation: &str) -> bool {
-        if let Some(rem) = self.remaining_once.get_mut(operation) {
-            if *rem > 0 {
-                *rem -= 1;
-                return true;
-            }
+        if let Some(rem) = self.remaining_once.get_mut(operation)
+            && *rem > 0
+        {
+            *rem -= 1;
+            return true;
         }
-        if let Some(&prob) = self.config.fail_after_commit.get(operation) {
-            if prob > 0.0 {
-                return self.next_f64() < prob;
-            }
+        if let Some(&prob) = self.config.fail_after_commit.get(operation)
+            && prob > 0.0
+        {
+            return self.next_f64() < prob;
         }
         false
     }

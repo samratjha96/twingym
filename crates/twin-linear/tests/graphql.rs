@@ -324,7 +324,8 @@ async fn paginates_and_filters_issues() {
     };
     let compound =
         |issue: &Value| todo(issue) && unstarted(issue) && priority_two(issue) && bug(issue);
-    let cases: [(Value, &dyn Fn(&Value) -> bool); 5] = [
+    type IssuePredicate<'a> = &'a dyn Fn(&Value) -> bool;
+    let cases: [(Value, IssuePredicate<'_>); 5] = [
         (json!({ "state": { "name": { "eq": "Todo" } } }), &todo),
         (
             json!({ "state": { "type": { "eq": "unstarted" } } }),

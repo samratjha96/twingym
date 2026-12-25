@@ -92,8 +92,3 @@ impl Twin for GitHubTwin {
         http_api::router(world)
     }
 }
-
-// World performs individual SQL operations under its own lock. Serialize compound
-// GitHub operations too, so competing router/fixture calls cannot allocate the same
-// issue number or independently merge the same pull request.
-static OPERATIONS: std::sync::Mutex<()> = std::sync::Mutex::new(());

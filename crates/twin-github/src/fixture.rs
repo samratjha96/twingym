@@ -1,5 +1,5 @@
 use crate::{
-    OPERATIONS, checks,
+    checks,
     http_api::Result,
     issues,
     model::{Repo, create_repo},
@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use twingym_core::{CoreError, World};
 
 pub fn triage_repo(world: &World) -> std::result::Result<Value, CoreError> {
-    let _guard = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
+    let _guard = world.lock_op();
     seed(world).map_err(|err| CoreError::InvalidArgument(format!("triage_repo: {err:?}")))
 }
 

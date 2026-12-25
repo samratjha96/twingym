@@ -2,7 +2,7 @@ use crate::chaos::ChaosConfig;
 use crate::error::CoreError;
 use crate::twin::Twin;
 use crate::world::{World, WorldPod};
-use axum::extract::{Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -27,13 +27,17 @@ pub fn control_router(state: ControlState) -> Router {
         .route("/state", get(get_state))
         .route("/log", get(get_log))
         .route("/reset", post(reset_world))
+        .route("/seed", post(seed_world))
         .route("/snapshot", post(create_snapshot))
         .route("/restore", post(restore_snapshot))
         .route("/clock/advance", post(advance_clock))
         .route("/chaos", post(set_chaos))
         .route("/invariants/check", post(check_invariants))
         .route("/pod/export", get(export_pod))
-        .route("/pod/import", post(import_pod))
+        .route(
+            "/pod/import",
+            post(import_pod).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), require_admin))
         .with_state(state.clone());
 
@@ -82,6 +86,7 @@ async fn list_services(State(state): State<ControlState>) -> Json<Value> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceQuery {
     service: Option<String>,
 }
@@ -101,12 +106,16 @@ async fn get_state(
         )
             .into_response();
     };
+    let _op = state.world.lock_op();
     let mut resources = serde_json::Map::new();
     for res in twin.resources() {
         let rows = state.world.list(&res.table).unwrap_or_default();
         resources.insert(res.table, Value::Array(rows));
     }
-    let invariants = state.world.check_invariants(twin.as_ref()).unwrap_or_default();
+    let invariants = state
+        .world
+        .check_invariants_unlocked(twin.as_ref())
+        .unwrap_or_default();
     Json(json!({
         "service": svc_name,
         "clock": state.world.now(),
@@ -119,6 +128,7 @@ async fn get_state(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LogQuery {
     service: Option<String>,
     #[serde(default)]
@@ -133,11 +143,21 @@ async fn get_log(State(state): State<ControlState>, Query(q): Query<LogQuery>) -
     Json(json!({"entries": entries}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SeedReq {
+    service: String,
+    fixture: String,
+}
+
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 struct ResetReq {
     initial_time: Option<i64>,
     service: Option<String>,
     fixture: Option<String>,
+    #[serde(default)]
+    seeds: Vec<SeedReq>,
 }
 
 async fn reset_world(
@@ -145,7 +165,8 @@ async fn reset_world(
     body: Option<Json<ResetReq>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
-    let twin = if req.service.is_some() || req.fixture.is_some() {
+    let mut plan: Vec<(&Arc<dyn Twin>, String)> = Vec::new();
+    if req.service.is_some() || req.fixture.is_some() {
         let name = req.service.as_ref().or_else(|| state.twin_order.first());
         let Some(twin) = name.and_then(|name| state.twins.get(name)) else {
             let name = name.map(String::as_str).unwrap_or_default();
@@ -155,13 +176,22 @@ async fn reset_world(
             )
             .into_response();
         };
-        Some(twin)
-    } else {
-        None
-    };
-    let seed = twin.zip(req.fixture.as_deref());
-    if let Some((twin, fixture)) = seed {
-        if !twin.fixtures().contains(&fixture) {
+        if let Some(fixture) = req.fixture {
+            plan.push((twin, fixture));
+        }
+    }
+    for entry in req.seeds {
+        let Some(twin) = state.twins.get(&entry.service) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("unknown service '{}'", entry.service)})),
+            )
+                .into_response();
+        };
+        plan.push((twin, entry.fixture));
+    }
+    for (twin, fixture) in &plan {
+        if !twin.fixtures().contains(&fixture.as_str()) {
             let name = twin.name();
             let error = CoreError::InvalidArgument(format!(
                 "unknown fixture '{fixture}' for service '{name}'"
@@ -179,19 +209,56 @@ async fn reset_world(
                 .into_response();
         }
     };
-    let seeded = match seed {
-        Some((twin, fixture)) => match twin.seed_fixture(&replacement, fixture) {
+    let seeded = if plan.is_empty() {
+        Value::Null
+    } else if plan.len() == 1 {
+        let (twin, fixture) = &plan[0];
+        match twin.seed_fixture(&replacement, fixture) {
             Ok(value) => value,
             Err(e) => {
                 return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
                     .into_response();
             }
-        },
-        None => Value::Null,
+        }
+    } else {
+        let mut results = serde_json::Map::new();
+        for (twin, fixture) in &plan {
+            match twin.seed_fixture(&replacement, fixture) {
+                Ok(value) => {
+                    results.insert(twin.name().to_string(), value);
+                }
+                Err(e) => {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+                        .into_response();
+                }
+            }
+        }
+        Value::Object(results)
     };
     let clock = replacement.now();
     state.world.commit_reset(replacement);
     Json(json!({"ok": true, "clock": clock, "seeded": seeded})).into_response()
+}
+
+async fn seed_world(State(state): State<ControlState>, Json(req): Json<SeedReq>) -> Response {
+    let Some(twin) = state.twins.get(&req.service) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown service '{}'", req.service)})),
+        )
+            .into_response();
+    };
+    match state.world.seed_service(twin.as_ref(), &req.fixture) {
+        Ok(seeded) => Json(json!({
+            "ok": true,
+            "service": req.service,
+            "fixture": req.fixture,
+            "clock": state.world.now(),
+            "seeded": seeded,
+        }))
+        .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 async fn create_snapshot(State(state): State<ControlState>) -> Response {
@@ -206,6 +273,7 @@ async fn create_snapshot(State(state): State<ControlState>) -> Response {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RestoreReq {
     snapshot_id: String,
 }
@@ -221,6 +289,7 @@ async fn restore_snapshot(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ClockReq {
     seconds: i64,
 }
@@ -228,12 +297,15 @@ struct ClockReq {
 async fn advance_clock(
     State(state): State<ControlState>,
     Json(req): Json<ClockReq>,
-) -> Json<Value> {
-    let clock = state.world.advance_clock(req.seconds);
-    Json(json!({"clock": clock}))
+) -> Response {
+    match state.world.advance_clock(req.seconds) {
+        Ok(clock) => Json(json!({"clock": clock})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChaosReq {
     service: Option<String>,
     #[serde(flatten)]

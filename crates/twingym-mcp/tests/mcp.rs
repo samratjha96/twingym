@@ -170,6 +170,7 @@ async fn tools_list_exposes_every_tool_with_schema() {
             "get_state",
             "get_request_log",
             "reset_world",
+            "seed_fixture",
             "snapshot",
             "restore",
             "advance_clock",

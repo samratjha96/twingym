@@ -420,6 +420,18 @@ document.addEventListener("click", (e) => {
 
 // ---------- Actions ----------
 
+$("seed").addEventListener("click", () => {
+  const desc = descriptor();
+  if (!desc) return;
+  openMenu(
+    $("seed-menu"),
+    desc.fixtures.map((f) => [
+      f,
+      () => act(`Seeded ${f}`, () => api("POST", "/seed", { service: desc.name, fixture: f })),
+    ])
+  );
+});
+
 $("reset").addEventListener("click", () => {
   const desc = descriptor();
   if (!desc) return;

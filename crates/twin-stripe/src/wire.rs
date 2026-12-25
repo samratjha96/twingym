@@ -7,7 +7,6 @@ use axum::{
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
-use tokio::sync::Mutex;
 use twingym_core::{CoreError, IdempotencyRecord, World};
 
 const SERVICE: &str = "stripe";
@@ -128,8 +127,6 @@ impl From<CoreError> for Error {
 #[derive(Clone)]
 pub(crate) struct State {
     pub(crate) world: Arc<World>,
-    // Serialize provider requests across World calls so concurrent refunds and keyed writes cannot race.
-    requests: Arc<Mutex<()>>,
     deliveries: webhook::Delivery,
 }
 
@@ -137,7 +134,6 @@ impl State {
     pub(crate) fn new(world: Arc<World>) -> Self {
         Self {
             world,
-            requests: Arc::new(Mutex::new(())),
             deliveries: webhook::Delivery::from_env(),
         }
     }
@@ -219,7 +215,7 @@ pub(crate) async fn handle(
             key,
             events: vec![],
         };
-        let _serial = state.requests.lock().await;
+        let _serial = state.world.lock_op();
         let result = execute(
             &mut ctx,
             &parts.method,

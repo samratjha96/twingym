@@ -1,4 +1,4 @@
-use crate::{OPERATIONS, checks, issues, model::*, pulls};
+use crate::{checks, issues, model::*, pulls};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -141,7 +141,21 @@ pub fn router(world: Arc<World>) -> Router {
         .with_state(world)
 }
 
+#[derive(Clone, Copy)]
+struct FaultTag(&'static str);
+
 async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> Response {
+    let method = req.method().as_str().to_string();
+    let path = req
+        .extensions()
+        .get::<OriginalUri>()
+        .map(|uri| uri.0.path().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+    let request_id = world.next_id("gh_req");
+    let latency = world.chaos_latency_ms("github");
+    if latency != 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
+    }
     let auth = authenticated(req.headers());
     let limit = if auth { "5000" } else { "60" };
     let read = matches!(*req.method(), Method::GET | Method::HEAD);
@@ -154,6 +168,20 @@ async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> 
     } else {
         next.run(req).await
     };
+    let fault = if limited {
+        Some("rate_limit")
+    } else {
+        response.extensions().get::<FaultTag>().map(|t| t.0)
+    };
+    let _ = world.record_request(
+        "github",
+        &method,
+        &path,
+        response.status().as_u16(),
+        &request_id,
+        false,
+        fault,
+    );
     let headers = response.headers_mut();
     headers.insert(
         "x-github-api-version",
@@ -186,16 +214,13 @@ fn authenticated(headers: &HeaderMap) -> bool {
 }
 
 type Endpoint = fn(&Context<'_>) -> Result<Response>;
+type PathResult = std::result::Result<Path<HashMap<String, String>>, PathRejection>;
+type EndpointFuture = std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send>>;
 
 fn endpoint(
     operation: &'static str,
     handler: Endpoint,
-) -> impl Fn(
-    State<Arc<World>>,
-    std::result::Result<Path<HashMap<String, String>>, PathRejection>,
-    Request,
-) -> std::pin::Pin<Box<dyn Future<Output = Result<Response>> + Send>>
-+ Clone {
+) -> impl Fn(State<Arc<World>>, PathResult, Request) -> EndpointFuture + Clone {
     move |State(world), path, req| {
         Box::pin(async move {
             let Path(params) = path
@@ -237,11 +262,14 @@ fn endpoint(
                 json!({})
             };
             tokio::task::spawn_blocking(move || {
-                let _guard = OPERATIONS.lock().unwrap_or_else(|err| err.into_inner());
+                let _guard = world.lock_op();
                 let cx = Context::new(&world, &params, &uri, authority.as_ref(), body)?;
                 let response = handler(&cx)?;
                 if write && world.should_fail_after_commit("github", operation) {
-                    return Err(ApiError::new(StatusCode::BAD_GATEWAY, "Bad Gateway"));
+                    let mut err =
+                        ApiError::new(StatusCode::BAD_GATEWAY, "Bad Gateway").into_response();
+                    err.extensions_mut().insert(FaultTag("fail_after_commit"));
+                    return Ok(err);
                 }
                 Ok(response)
             })

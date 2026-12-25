@@ -46,6 +46,15 @@ pub fn definitions() -> Value {
             &[]
         ),
         tool(
+            "seed_fixture",
+            "Seed a service fixture into the current world without wiping other services.",
+            json!({
+                "service": service,
+                "fixture": {"type": "string", "description": "Fixture name from list_services."},
+            }),
+            &["service", "fixture"]
+        ),
+        tool(
             "snapshot",
             "Save the whole world in memory. Returns a snapshot_id for restore and state_diff.",
             json!({}),
@@ -235,6 +244,12 @@ impl Control {
                 // Reset wipes the server's snapshots, so their baselines are gone too.
                 self.snapshot_captures.clear();
                 Ok(out)
+            }
+            "seed_fixture" => {
+                let service = req_str(args, "service")?;
+                let fixture = req_str(args, "fixture")?;
+                self.post("/seed", json!({"service": service, "fixture": fixture}))
+                    .await
             }
             "snapshot" => {
                 let capture = self.capture().await?;

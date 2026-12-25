@@ -57,6 +57,7 @@ struct WorldInner {
 }
 
 pub struct World {
+    op_lock: Mutex<()>,
     inner: Mutex<WorldInner>,
 }
 
@@ -72,6 +73,7 @@ impl World {
         let conn = Connection::open_in_memory()?;
         init_schema(&conn, &resources)?;
         Ok(Self {
+            op_lock: Mutex::new(()),
             inner: Mutex::new(WorldInner {
                 conn,
                 clock,
@@ -84,14 +86,23 @@ impl World {
         })
     }
 
-    pub fn now(&self) -> i64 {
-        self.inner.lock().unwrap().clock
+    pub fn lock_op(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.op_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn advance_clock(&self, seconds: i64) -> i64 {
-        let mut guard = self.inner.lock().unwrap();
-        guard.clock += seconds;
-        guard.clock
+    pub fn now(&self) -> i64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clock
+    }
+
+    pub fn advance_clock(&self, seconds: i64) -> Result<i64, CoreError> {
+        let _op = self.lock_op();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let next = guard
+            .clock
+            .checked_add(seconds)
+            .ok_or_else(|| CoreError::InvalidArgument("clock overflow".to_string()))?;
+        guard.clock = next;
+        Ok(next)
     }
 
     pub fn next_id(&self, prefix: &str) -> String {
@@ -244,6 +255,7 @@ impl World {
             .unwrap_or(0)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn record_request(
         &self,
         service: &str,
@@ -319,7 +331,15 @@ impl World {
     }
 
     pub fn check_invariants(&self, twin: &dyn Twin) -> Result<Vec<InvariantResult>, CoreError> {
-        let guard = self.inner.lock().unwrap();
+        let _op = self.lock_op();
+        self.check_invariants_unlocked(twin)
+    }
+
+    pub(crate) fn check_invariants_unlocked(
+        &self,
+        twin: &dyn Twin,
+    ) -> Result<Vec<InvariantResult>, CoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut results = Vec::new();
         for inv in twin.invariants() {
             let mut stmt = guard.conn.prepare(&inv.sql)?;
@@ -356,8 +376,8 @@ impl World {
         Ok(results)
     }
 
-    pub fn export_pod(&self) -> Result<WorldPod, CoreError> {
-        let guard = self.inner.lock().unwrap();
+    fn export_pod_unlocked(&self) -> Result<WorldPod, CoreError> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let data = guard.conn.serialize(DatabaseName::Main)?;
         Ok(WorldPod {
             version: 1,
@@ -368,9 +388,15 @@ impl World {
         })
     }
 
+    pub fn export_pod(&self) -> Result<WorldPod, CoreError> {
+        let _op = self.lock_op();
+        self.export_pod_unlocked()
+    }
+
     pub fn import_pod(&self, pod: &WorldPod) -> Result<(), CoreError> {
+        let _op = self.lock_op();
         let fresh = deserialize_pod_database(&pod.db_bytes)?;
-        let resources = self.inner.lock().unwrap().resources.clone();
+        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
         validate_pod_database(&fresh, &resources)?;
         self.install_pod(pod, fresh);
         Ok(())
@@ -378,7 +404,7 @@ impl World {
 
     fn install_pod(&self, pod: &WorldPod, conn: Connection) {
         let chaos = pod.chaos.clone();
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn = conn;
         guard.clock = pod.clock;
         guard.id_counter = pod.id_counter;
@@ -386,8 +412,9 @@ impl World {
     }
 
     pub fn snapshot(&self) -> Result<String, CoreError> {
-        let pod = self.export_pod()?;
-        let mut guard = self.inner.lock().unwrap();
+        let _op = self.lock_op();
+        let pod = self.export_pod_unlocked()?;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.snapshot_seq += 1;
         let id = format!("snap_{:06}", guard.snapshot_seq);
         guard.snapshots.insert(id.clone(), pod);
@@ -395,8 +422,9 @@ impl World {
     }
 
     pub fn restore(&self, snapshot_id: &str) -> Result<(), CoreError> {
+        let _op = self.lock_op();
         let pod = {
-            let guard = self.inner.lock().unwrap();
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.snapshots.get(snapshot_id).cloned().ok_or_else(|| {
                 CoreError::NotFound {
                     resource: "snapshot".to_string(),
@@ -411,10 +439,43 @@ impl World {
     }
 
     pub fn list_snapshots(&self) -> Vec<String> {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut keys: Vec<String> = guard.snapshots.keys().cloned().collect();
         keys.sort();
         keys
+    }
+
+    pub fn seed_service(&self, twin: &dyn Twin, fixture: &str) -> Result<Value, CoreError> {
+        if !twin.fixtures().contains(&fixture) {
+            return Err(CoreError::InvalidArgument(format!(
+                "unknown fixture '{fixture}' for service '{}'",
+                twin.name()
+            )));
+        }
+        let _op = self.lock_op();
+        let pod = self.export_pod_unlocked()?;
+        let conn = deserialize_pod_database(&pod.db_bytes)?;
+        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
+        let staged = Self {
+            op_lock: Mutex::new(()),
+            inner: Mutex::new(WorldInner {
+                conn,
+                clock: pod.clock,
+                id_counter: pod.id_counter,
+                chaos: pod.chaos,
+                snapshots: HashMap::new(),
+                snapshot_seq: 0,
+                resources,
+            }),
+        };
+        let seeded = twin.seed_fixture(&staged, fixture)?;
+        let staged_inner = staged.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut live = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        live.conn = staged_inner.conn;
+        live.clock = staged_inner.clock;
+        live.id_counter = staged_inner.id_counter;
+        live.chaos = staged_inner.chaos;
+        Ok(seeded)
     }
 
     pub fn reset(&self, initial_time: Option<i64>) -> Result<(), CoreError> {
@@ -423,13 +484,14 @@ impl World {
     }
 
     pub(crate) fn prepare_reset(&self, initial_time: Option<i64>) -> Result<Self, CoreError> {
-        let resources = self.inner.lock().unwrap().resources.clone();
+        let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
         Self::empty(resources, initial_time.unwrap_or(DEFAULT_INITIAL_TIME))
     }
 
     pub(crate) fn commit_reset(&self, replacement: Self) {
-        let mut replacement = replacement.inner.into_inner().unwrap();
-        let mut live = self.inner.lock().unwrap();
+        let _op = self.lock_op();
+        let mut replacement = replacement.inner.into_inner().unwrap_or_else(|e| e.into_inner());
+        let mut live = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         // Keep snapshot IDs unique across resets, even though the snapshots are cleared.
         replacement.snapshot_seq = live.snapshot_seq;
         std::mem::swap(&mut *live, &mut replacement);
@@ -648,7 +710,7 @@ mod tests {
             ),
         ] {
             world.put("dummy_items", "saved", &current).unwrap();
-            let live_clock = world.advance_clock(60);
+            let live_clock = world.advance_clock(60).unwrap();
             let (status, _) = post("/_twin/reset", payload.clone()).await;
             assert_eq!(status, expected, "{payload}");
             let live_rows = world.list("dummy_items").unwrap();
@@ -689,7 +751,7 @@ mod tests {
             .unwrap();
         let snap = world.snapshot().unwrap();
 
-        world.advance_clock(3600);
+        world.advance_clock(3600).unwrap();
         world
             .put("dummy_items", &id, &serde_json::json!({"id": id, "v": 2}))
             .unwrap();
@@ -776,7 +838,7 @@ mod tests {
             assert_eq!(world.now(), DEFAULT_INITIAL_TIME);
         }
 
-        world.advance_clock(60);
+        world.advance_clock(60).unwrap();
         world
             .record_request("dummy", "GET", "/items", 200, "req_2", false, None)
             .unwrap();
@@ -847,5 +909,76 @@ mod tests {
                 json!({"error": "unknown service 'missing'"})
             )
         );
+    }
+
+    #[tokio::test]
+    async fn clock_overflow_returns_400_without_poisoning_world() {
+        use axum::http::StatusCode;
+        use serde_json::json;
+
+        let (app, world) = control_app();
+        let (status, _) =
+            control_request(&app, "POST", "/_twin/clock/advance", json!({"seconds": i64::MAX}))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(world.now(), DEFAULT_INITIAL_TIME);
+        let (health_status, health) = control_request(&app, "GET", "/_twin/health", Value::Null).await;
+        assert_eq!(health_status, StatusCode::OK);
+        assert_eq!(health["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn vendor_host_cannot_reach_control_plane_and_unknown_reset_fields_fail() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let (app, world) = control_app();
+        world
+            .put("dummy_items", "keep", &json!({"id": "keep"}))
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_twin/reset")
+                    .header("host", "api.dummy.test")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(world.get("dummy_items", "keep").unwrap().is_some());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_twin/reset")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"fixtures":["seeded"]}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(resp.status().is_client_error());
+        assert!(world.get("dummy_items", "keep").unwrap().is_some());
+
+        let (status, _) = control_request(
+            &app,
+            "POST",
+            "/_twin/seed",
+            json!({"service": "dummy", "fixture": "seeded"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(world.get("dummy_items", "keep").unwrap().is_some());
+        assert_eq!(world.list("dummy_items").unwrap().len(), 2);
     }
 }

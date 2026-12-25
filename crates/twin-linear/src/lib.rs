@@ -26,8 +26,6 @@ pub struct LinearTwin;
 struct Api {
     world: Arc<World>,
     schema: Schema<Query, Mutation, async_graphql::EmptySubscription>,
-    // World locks individual SQL operations, not a complete GraphQL request.
-    requests: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Twin for LinearTwin {
@@ -111,11 +109,7 @@ impl Twin for LinearTwin {
                 get(|| async { Json(json!({"service": "linear"})) }),
             )
             .route("/graphql", post(graphql))
-            .with_state(Api {
-                world,
-                schema,
-                requests: Default::default(),
-            })
+            .with_state(Api { world, schema })
     }
 }
 
@@ -345,15 +339,32 @@ async fn graphql(
     headers: HeaderMap,
     request: Result<Json<Request>, JsonRejection>,
 ) -> Response {
+    let request_id = api.world.next_id("lin_req");
+    let latency = api.world.chaos_latency_ms("linear");
+    if latency != 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(latency)).await;
+    }
+    let record = |status: StatusCode, fault: Option<&str>| {
+        let _ = api.world.record_request(
+            "linear",
+            "POST",
+            "/graphql",
+            status.as_u16(),
+            &request_id,
+            false,
+            fault,
+        );
+    };
     if !authorized(&headers) {
+        record(StatusCode::UNAUTHORIZED, None);
         return error_response(
             StatusCode::UNAUTHORIZED,
             "UNAUTHENTICATED",
             "Authentication required",
         );
     }
-    let _request = api.requests.lock().await;
     if api.world.should_rate_limit("linear") {
+        record(StatusCode::TOO_MANY_REQUESTS, Some("rate_limit"));
         return error_response(
             StatusCode::TOO_MANY_REQUESTS,
             "RATE_LIMITED",
@@ -363,6 +374,7 @@ async fn graphql(
     let Json(request) = match request {
         Ok(request) => request,
         Err(error) => {
+            record(error.status(), None);
             return error_response(
                 error.status(),
                 "BAD_REQUEST",
@@ -372,6 +384,7 @@ async fn graphql(
     };
     let input_too_deep = match document_nesting(&request.query) {
         Err(NestingError::Document) => {
+            record(StatusCode::OK, None);
             return error_response(
                 StatusCode::OK,
                 "GRAPHQL_VALIDATION_FAILED",
@@ -385,6 +398,7 @@ async fn graphql(
             .all(|value| input_nesting_allowed(value, MAX_INPUT_NESTING, MAX_INPUT_OBJECTS)),
     };
     if input_too_deep {
+        record(StatusCode::OK, None);
         return error_response(
             StatusCode::OK,
             "BAD_USER_INPUT",
@@ -393,13 +407,33 @@ async fn graphql(
     }
     // Runs after `document_nesting`, which bounds selection-set recursion.
     if let Err(message) = expanded_selections_allowed(&request.query) {
+        record(StatusCode::OK, None);
         return error_response(StatusCode::OK, "GRAPHQL_VALIDATION_FAILED", message);
     }
-    let mut result = api.schema.execute(request).await;
+    let handle = tokio::runtime::Handle::current();
+    let world = api.world.clone();
+    let schema = api.schema.clone();
+    let mut result = match tokio::task::spawn_blocking(move || {
+        let _op = world.lock_op();
+        handle.block_on(schema.execute(request))
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            record(StatusCode::INTERNAL_SERVER_ERROR, None);
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "INTERNAL_SERVER_ERROR",
+                "GraphQL execution failed",
+            );
+        }
+    };
     for error in &mut result.errors {
         let extensions = error.extensions.get_or_insert_with(Default::default);
         match extensions.get("code") {
             Some(async_graphql::Value::String(code)) if code == mutation::POST_COMMIT_ERROR => {
+                record(StatusCode::BAD_GATEWAY, Some("fail_after_commit"));
                 return error_response(
                     StatusCode::BAD_GATEWAY,
                     mutation::POST_COMMIT_ERROR,
@@ -410,5 +444,6 @@ async fn graphql(
             _ => {}
         }
     }
+    record(StatusCode::OK, None);
     (StatusCode::OK, Json(result)).into_response()
 }

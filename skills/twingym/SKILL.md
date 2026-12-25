@@ -14,6 +14,7 @@ the `/_twin/*` control API, most easily via the `twingym mcp` tools.
 ```sh
 twingym serve                          # http://127.0.0.1:5110
 twingym serve --port 5120 --bind 127.0.0.1
+twingym serve --seed stripe:ecommerce_dispute --seed github:triage_repo --seed linear:engineering_sprint
 TWINGYM_ADMIN_TOKEN=dev twingym serve  # require X-TwinGym-Admin-Token on /_twin/*
 ```
 
@@ -30,10 +31,10 @@ twingym exec -- npm test
 twingym exec --twin-url http://127.0.0.1:5120 -- python app.py
 ```
 
-The `--` is required. If `exec` reports "proxy not yet implemented", your build
-predates the proxy. Point the SDK's base URL at the twin's `mount` from
-`list_services` instead (`http://127.0.0.1:5110/` for Stripe,
-`http://127.0.0.1:5110/github`, `http://127.0.0.1:5110/linear`).
+The `--` is required. If your HTTP client ignores proxy environment variables,
+point the SDK's base URL at the twin's `mount` from `list_services` instead
+(`http://127.0.0.1:5110/` for Stripe, `http://127.0.0.1:5110/github`,
+`http://127.0.0.1:5110/linear`).
 
 ## 3. Register the MCP tools
 
@@ -84,6 +85,7 @@ OpenCode, in `opencode.json`:
 | `get_state` `{service}` | Rows per resource, clock, chaos, snapshot ids, invariant results. |
 | `get_request_log` `{service?, after?}` | Requests served. Page with the last `seq` as `after`. |
 | `reset_world` `{service?, fixture?, initial_time?}` | Wipe everything (data, chaos, snapshots); optionally seed a fixture. |
+| `seed_fixture` `{service, fixture}` | Seed one service's fixture into the current world without wiping other services. |
 | `snapshot` / `restore` `{snapshot_id}` | Save and rewind the whole world, clock included. |
 | `advance_clock` `{seconds}` | 3600 = 1h, 86400 = 1d. Drives trials, expiries, retries. |
 | `set_chaos` `{service, seed, rate_limit_prob, latency_ms, fail_after_commit, fail_after_commit_once}` | Replaces that service's fault config. `{service}` alone turns chaos off. |
@@ -130,6 +132,7 @@ curl -s localhost:5110/_twin/services
 curl -s 'localhost:5110/_twin/state?service=stripe'
 curl -s 'localhost:5110/_twin/log?service=stripe&after=0'
 curl -s -XPOST localhost:5110/_twin/reset -H 'content-type: application/json' -d '{}'
+curl -s -XPOST localhost:5110/_twin/seed -H 'content-type: application/json' -d '{"service":"stripe","fixture":"ecommerce_dispute"}'
 curl -s -XPOST localhost:5110/_twin/snapshot
 curl -s -XPOST localhost:5110/_twin/restore -H 'content-type: application/json' -d '{"snapshot_id":"snap_000001"}'
 curl -s -XPOST localhost:5110/_twin/clock/advance -H 'content-type: application/json' -d '{"seconds":3600}'

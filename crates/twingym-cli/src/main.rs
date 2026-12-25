@@ -21,8 +21,11 @@ enum Command {
         bind: String,
         #[arg(long, default_value_t = 5110)]
         port: u16,
-        #[arg(long, env = "TWINGYM_ADMIN_TOKEN")]
+        #[arg(long, env = "TWINGYM_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
+        /// Seed one or more fixtures on startup as SERVICE:FIXTURE (repeatable)
+        #[arg(long = "seed", value_name = "SERVICE:FIXTURE")]
+        seeds: Vec<String>,
     },
     /// Run a command with HTTPS traffic to simulated vendor hosts intercepted locally
     Exec {
@@ -35,7 +38,7 @@ enum Command {
     Mcp {
         #[arg(long, default_value = "http://127.0.0.1:5110")]
         twin_url: String,
-        #[arg(long, env = "TWINGYM_ADMIN_TOKEN")]
+        #[arg(long, env = "TWINGYM_ADMIN_TOKEN", hide_env_values = true)]
         admin_token: Option<String>,
     },
 }
@@ -65,9 +68,20 @@ async fn main() -> Result<()> {
             bind,
             port,
             admin_token,
+            seeds,
         } => {
             let twins = default_twins();
             let world = Arc::new(World::new(&twins)?);
+            for spec in &seeds {
+                let Some((svc, fixture)) = spec.split_once(':') else {
+                    anyhow::bail!("invalid --seed '{spec}': expected SERVICE:FIXTURE");
+                };
+                let Some(twin) = twins.iter().find(|t| t.name() == svc) else {
+                    anyhow::bail!("unknown service '{svc}' in --seed '{spec}'");
+                };
+                world.seed_service(twin.as_ref(), fixture)?;
+                tracing::info!("Seeded {svc}:{fixture}");
+            }
             let app = build_app(world, twins, admin_token).merge(twingym_mcp::console_router());
             let addr = format!("{bind}:{port}");
             let listener = tokio::net::TcpListener::bind(&addr).await?;

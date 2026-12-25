@@ -6,7 +6,6 @@ use axum::Router;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tower::ServiceExt;
-use tower_http::cors::CorsLayer;
 
 pub fn build_app(
     world: Arc<World>,
@@ -48,25 +47,21 @@ pub fn build_app(
     let host_routers = Arc::new(host_routers);
     let fallback_app = base.clone();
 
-    Router::new()
-        .fallback(move |req: Request| {
-            let host_routers = host_routers.clone();
-            let fallback_app = fallback_app.clone();
-            async move {
-                let host = req
-                    .headers()
-                    .get(http::header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
-                if let Some(h) = host {
-                    if !req.uri().path().starts_with("/_twin") {
-                        if let Some(router) = host_routers.get(&h) {
-                            return router.clone().oneshot(req).await.unwrap();
-                        }
-                    }
-                }
-                fallback_app.oneshot(req).await.unwrap()
+    Router::new().fallback(move |req: Request| {
+        let host_routers = host_routers.clone();
+        let fallback_app = fallback_app.clone();
+        async move {
+            let host = req
+                .headers()
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(|h| h.split(':').next().unwrap_or(h).to_ascii_lowercase());
+            if let Some(h) = host
+                && let Some(router) = host_routers.get(&h)
+            {
+                return router.clone().oneshot(req).await.unwrap();
             }
-        })
-        .layer(CorsLayer::permissive())
+            fallback_app.oneshot(req).await.unwrap()
+        }
+    })
 }

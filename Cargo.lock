@@ -1988,7 +1988,6 @@ dependencies = [
  "tower",
  "tower-layer",
  "tower-service",
- "tracing",
  "url",
 ]
 
@@ -2075,7 +2074,6 @@ checksum = "e421abadd41a4225275504ea4d6566923418b7f05506fbc9c0fe86ba7396114b"
 name = "twin-github"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "axum",
  "http",
  "reqwest",
@@ -2151,7 +2149,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tower",
- "tower-http",
  "tracing",
 ]
 

@@ -282,6 +282,7 @@ fn teams(world: &twingym_core::World) -> Result<HashMap<String, Team>> {
 
 pub(crate) struct Query;
 
+#[allow(clippy::too_many_arguments)]
 #[Object]
 impl Query {
     async fn viewer(&self) -> User {
