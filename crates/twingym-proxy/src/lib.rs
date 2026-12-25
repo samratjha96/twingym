@@ -78,6 +78,7 @@ pub async fn run_exec(twin_addr: &str, hosts: &[String], cmd: &[String]) -> Resu
         command.env(var, LOOPBACK_BYPASS);
     }
     command.env(NODE_PROXY_ENV, "1");
+    command.env_remove("TWINGYM_ADMIN_TOKEN");
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to start `{program}`"))?;

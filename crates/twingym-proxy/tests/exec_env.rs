@@ -9,12 +9,14 @@ async fn run_exec_configures_child_env_returns_exit_code_and_cleans_up() {
     unsafe {
         std::env::set_var("NO_PROXY", "api.stripe.com");
         std::env::set_var("NODE_USE_ENV_PROXY", "0");
+        std::env::set_var("TWINGYM_ADMIN_TOKEN", "do-not-leak-to-child");
     }
     let twin = common::start_echo_twin().await;
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("env.txt");
     let script = format!(
         "test -s \"$SSL_CERT_FILE\" || exit 9; \
+         test -z \"${{TWINGYM_ADMIN_TOKEN:-}}\" || exit 10; \
          printf '%s\\n' \"$SSL_CERT_FILE\" \"$REQUESTS_CA_BUNDLE\" \"$NODE_EXTRA_CA_CERTS\" \"$CURL_CA_BUNDLE\" \
          \"$HTTPS_PROXY\" \"$HTTP_PROXY\" \"$NO_PROXY\" \"$no_proxy\" \"$NODE_USE_ENV_PROXY\" > {}; exit 7",
         out.display()
