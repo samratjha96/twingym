@@ -1,0 +1,23 @@
+[package]
+name = "twingym-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "twingym"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+twin-github = { path = "../twin-github" }
+twin-linear = { path = "../twin-linear" }
+twin-stripe = { path = "../twin-stripe" }
+twingym-core = { path = "../twingym-core" }
+twingym-mcp = { path = "../twingym-mcp" }
+twingym-proxy = { path = "../twingym-proxy" }

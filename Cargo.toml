@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/twingym-core",
+    "crates/twingym-proxy",
+    "crates/twingym-mcp",
+    "crates/twin-stripe",
+    "crates/twin-github",
+    "crates/twin-linear",
+    "crates/twingym-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+hex = "0.4"
+hmac = "0.12"
+http = "1.2"
+rand = "0.8"
+rand_chacha = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled", "serialize"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

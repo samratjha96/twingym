@@ -1,0 +1,92 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::sync::Arc;
+use twin_github::GitHubTwin;
+use twin_linear::LinearTwin;
+use twin_stripe::StripeTwin;
+use twingym_core::{build_app, Twin, World};
+
+#[derive(Parser)]
+#[command(name = "twingym", version, about = "Open-source LocalStack for SaaS & Agent APIs")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start the local TwinGym server
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
+        #[arg(long, default_value_t = 5110)]
+        port: u16,
+        #[arg(long, env = "TWINGYM_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+    /// Run a command with HTTPS traffic to simulated vendor hosts intercepted locally
+    Exec {
+        #[arg(long, default_value = "http://127.0.0.1:5110")]
+        twin_url: String,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Start the local stdio MCP server for coding agents
+    Mcp {
+        #[arg(long, default_value = "http://127.0.0.1:5110")]
+        twin_url: String,
+        #[arg(long, env = "TWINGYM_ADMIN_TOKEN")]
+        admin_token: Option<String>,
+    },
+}
+
+fn default_twins() -> Vec<Arc<dyn Twin>> {
+    vec![
+        Arc::new(StripeTwin),
+        Arc::new(GitHubTwin),
+        Arc::new(LinearTwin),
+    ]
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "twingym=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Serve {
+            bind,
+            port,
+            admin_token,
+        } => {
+            let twins = default_twins();
+            let world = Arc::new(World::new(&twins)?);
+            let app = build_app(world, twins, admin_token).merge(twingym_mcp::console_router());
+            let addr = format!("{bind}:{port}");
+            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            tracing::info!("TwinGym listening on http://{addr}");
+            axum::serve(listener, app).await?;
+        }
+        Command::Exec { twin_url, cmd } => {
+            let twins = default_twins();
+            let hosts: Vec<String> = twins
+                .iter()
+                .flat_map(|t| t.hosts().iter().map(|h| (*h).to_string()))
+                .collect();
+            let code = twingym_proxy::run_exec(&twin_url, &hosts, &cmd).await?;
+            std::process::exit(code);
+        }
+        Command::Mcp {
+            twin_url,
+            admin_token,
+        } => {
+            twingym_mcp::run_stdio_mcp(&twin_url, admin_token).await?;
+        }
+    }
+    Ok(())
+}

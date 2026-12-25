@@ -1,0 +1,275 @@
+use crate::chaos::ChaosConfig;
+use crate::twin::Twin;
+use crate::world::{World, WorldPod};
+use axum::extract::{Query, Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+#[derive(Clone)]
+pub struct ControlState {
+    pub world: Arc<World>,
+    pub twins: Arc<HashMap<String, Arc<dyn Twin>>>,
+    pub twin_order: Arc<Vec<String>>,
+    pub admin_token: Option<String>,
+}
+
+pub fn control_router(state: ControlState) -> Router {
+    let protected = Router::new()
+        .route("/services", get(list_services))
+        .route("/state", get(get_state))
+        .route("/log", get(get_log))
+        .route("/reset", post(reset_world))
+        .route("/snapshot", post(create_snapshot))
+        .route("/restore", post(restore_snapshot))
+        .route("/clock/advance", post(advance_clock))
+        .route("/chaos", post(set_chaos))
+        .route("/invariants/check", post(check_invariants))
+        .route("/pod/export", get(export_pod))
+        .route("/pod/import", post(import_pod))
+        .layer(middleware::from_fn_with_state(state.clone(), require_admin))
+        .with_state(state.clone());
+
+    Router::new()
+        .route("/health", get(health))
+        .merge(protected)
+        .with_state(state)
+}
+
+async fn require_admin(
+    State(state): State<ControlState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(expected) = &state.admin_token {
+        let provided = req
+            .headers()
+            .get("x-twingym-admin-token")
+            .and_then(|v| v.to_str().ok());
+        if provided != Some(expected.as_str()) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "missing or invalid X-TwinGym-Admin-Token"})),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+async fn health(State(state): State<ControlState>) -> Json<Value> {
+    Json(json!({
+        "ok": true,
+        "clock": state.world.now(),
+        "services": *state.twin_order,
+    }))
+}
+
+async fn list_services(State(state): State<ControlState>) -> Json<Value> {
+    let list: Vec<Value> = state
+        .twin_order
+        .iter()
+        .filter_map(|k| state.twins.get(k).map(|t| t.describe()))
+        .collect();
+    Json(json!({"services": list}))
+}
+
+#[derive(Deserialize)]
+struct ServiceQuery {
+    service: Option<String>,
+}
+
+async fn get_state(
+    State(state): State<ControlState>,
+    Query(q): Query<ServiceQuery>,
+) -> Response {
+    let svc_name = match q.service.or_else(|| state.twin_order.first().cloned()) {
+        Some(n) => n,
+        None => return (StatusCode::NOT_FOUND, Json(json!({"error": "no services"}))).into_response(),
+    };
+    let Some(twin) = state.twins.get(&svc_name) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": format!("unknown service '{svc_name}'")})),
+        )
+            .into_response();
+    };
+    let mut resources = serde_json::Map::new();
+    for res in twin.resources() {
+        let rows = state.world.list(&res.table).unwrap_or_default();
+        resources.insert(res.table, Value::Array(rows));
+    }
+    let invariants = state.world.check_invariants(twin.as_ref()).unwrap_or_default();
+    Json(json!({
+        "service": svc_name,
+        "clock": state.world.now(),
+        "resources": resources,
+        "chaos": state.world.chaos_snapshot(&svc_name),
+        "snapshots": state.world.list_snapshots(),
+        "invariants": invariants,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LogQuery {
+    service: Option<String>,
+    #[serde(default)]
+    after: i64,
+}
+
+async fn get_log(State(state): State<ControlState>, Query(q): Query<LogQuery>) -> Json<Value> {
+    let entries = state
+        .world
+        .request_log(q.service.as_deref(), q.after)
+        .unwrap_or_default();
+    Json(json!({"entries": entries}))
+}
+
+#[derive(Deserialize, Default)]
+struct ResetReq {
+    initial_time: Option<i64>,
+    service: Option<String>,
+    fixture: Option<String>,
+}
+
+async fn reset_world(
+    State(state): State<ControlState>,
+    body: Option<Json<ResetReq>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or_default();
+    if let Err(e) = state.world.reset(req.initial_time) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
+            .into_response();
+    }
+    let mut seeded = Value::Null;
+    if let Some(fixture) = req.fixture {
+        let svc_name = req
+            .service
+            .or_else(|| state.twin_order.first().cloned())
+            .unwrap_or_default();
+        let Some(twin) = state.twins.get(&svc_name) else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": format!("unknown service '{svc_name}'")})),
+            )
+                .into_response();
+        };
+        match twin.seed_fixture(&state.world, &fixture) {
+            Ok(v) => seeded = v,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+                    .into_response()
+            }
+        }
+    }
+    Json(json!({"ok": true, "clock": state.world.now(), "seeded": seeded})).into_response()
+}
+
+async fn create_snapshot(State(state): State<ControlState>) -> Response {
+    match state.world.snapshot() {
+        Ok(id) => Json(json!({"snapshot_id": id})).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RestoreReq {
+    snapshot_id: String,
+}
+
+async fn restore_snapshot(
+    State(state): State<ControlState>,
+    Json(req): Json<RestoreReq>,
+) -> Response {
+    match state.world.restore(&req.snapshot_id) {
+        Ok(()) => Json(json!({"ok": true, "clock": state.world.now()})).into_response(),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ClockReq {
+    seconds: i64,
+}
+
+async fn advance_clock(
+    State(state): State<ControlState>,
+    Json(req): Json<ClockReq>,
+) -> Json<Value> {
+    let clock = state.world.advance_clock(req.seconds);
+    Json(json!({"clock": clock}))
+}
+
+#[derive(Deserialize)]
+struct ChaosReq {
+    service: Option<String>,
+    #[serde(flatten)]
+    config: ChaosConfig,
+}
+
+async fn set_chaos(State(state): State<ControlState>, Json(req): Json<ChaosReq>) -> Json<Value> {
+    let svc = req
+        .service
+        .or_else(|| state.twin_order.first().cloned())
+        .unwrap_or_else(|| "stripe".to_string());
+    state.world.set_chaos(&svc, req.config);
+    Json(json!({"ok": true, "service": svc}))
+}
+
+async fn check_invariants(
+    State(state): State<ControlState>,
+    body: Option<Json<ServiceQuery>>,
+) -> Response {
+    let req = body.map(|b| b.0).unwrap_or(ServiceQuery { service: None });
+    let mut all = serde_json::Map::new();
+    let names: Vec<String> = match req.service {
+        Some(s) => vec![s],
+        None => state.twin_order.as_ref().clone(),
+    };
+    for name in names {
+        if let Some(twin) = state.twins.get(&name) {
+            match state.world.check_invariants(twin.as_ref()) {
+                Ok(res) => {
+                    all.insert(name, serde_json::to_value(res).unwrap_or(Value::Null));
+                }
+                Err(e) => {
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({"error": e.to_string()})),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+    Json(json!({"invariants": all})).into_response()
+}
+
+async fn export_pod(State(state): State<ControlState>) -> Response {
+    match state.world.export_pod() {
+        Ok(pod) => Json(pod).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+async fn import_pod(State(state): State<ControlState>, Json(pod): Json<WorldPod>) -> Response {
+    match state.world.import_pod(&pod) {
+        Ok(()) => Json(json!({"ok": true, "clock": state.world.now()})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()}))).into_response(),
+    }
+}
