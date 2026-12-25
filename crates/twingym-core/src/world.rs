@@ -719,9 +719,10 @@ impl World {
         }
         let mut pending: Vec<PendingWebhook> = Vec::new();
         {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for sub in matching {
-                let delivery_id = format!("whdel_{}_{}", now, pending.len() + 1);
+                inner.id_counter = inner.id_counter.wrapping_add(1);
+                let delivery_id = format_delivery_uuid(sign_ts as u64, inner.id_counter);
                 let headers = build_webhook_headers(
                     service,
                     event_type,
@@ -801,6 +802,21 @@ fn validate_loopback_webhook_url(url: &str) -> Result<reqwest::Url, CoreError> {
     ))
 }
 
+fn format_delivery_uuid(ts: u64, counter: u64) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    let hi = (ts << 32) ^ (nanos << 12) ^ counter.rotate_left(17);
+    let lo = counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ nanos.rotate_left(29);
+    let a = (hi >> 32) as u32;
+    let b = ((hi >> 16) & 0xffff) as u16;
+    let c = ((hi & 0x0fff) | 0x4000) as u16;
+    let d = (((lo >> 48) & 0x3fff) | 0x8000) as u16;
+    let e = lo & 0xffff_ffff_ffff;
+    format!("{a:08x}-{b:04x}-{c:04x}-{d:04x}-{e:012x}")
+}
+
 fn build_webhook_headers(
     service: &str,
     event_type: &str,
@@ -813,10 +829,16 @@ fn build_webhook_headers(
     use sha2::Sha256;
     type HmacSha256 = Hmac<Sha256>;
 
+    let user_agent = match service {
+        "github" => "GitHub-Hookshot/760256b",
+        "stripe" => "Stripe/1.0 (+https://stripe.com/docs/webhooks)",
+        "slack" => "Slackbot 1.0 (+https://api.slack.com/robots)",
+        "linear" => "Linear-Webhook/1.0",
+        _ => "Webhook-Dispatcher/1.0",
+    };
     let mut headers = vec![
         ("content-type".to_string(), "application/json".to_string()),
-        ("x-twingym-service".to_string(), service.to_string()),
-        ("x-twingym-event".to_string(), event_type.to_string()),
+        ("user-agent".to_string(), user_agent.to_string()),
     ];
     if service == "github" {
         headers.push(("x-github-event".to_string(), event_type.to_string()));
@@ -832,7 +854,6 @@ fn build_webhook_headers(
             hex::encode(mac.finalize().into_bytes())
         };
         let sig = sign(body);
-        headers.push(("x-twingym-signature".to_string(), format!("sha256={sig}")));
         match service {
             "github" => headers.push(("x-hub-signature-256".to_string(), format!("sha256={sig}"))),
             "linear" => headers.push(("linear-signature".to_string(), sig)),

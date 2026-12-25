@@ -10,9 +10,9 @@ use std::sync::Arc;
 use twingym_core::{CoreError, InvariantSpec, ResourceSpec, Twin, World};
 
 const SERVICE: &str = "slack";
-const TEAM_ID: &str = "T_TWINGYM";
-const BOT_USER: &str = "U_TWINGYM_BOT";
-const BOT_ID: &str = "B_TWINGYM_BOT";
+const TEAM_ID: &str = "T01ACME0001";
+const BOT_USER: &str = "U01BOT00001";
+const BOT_ID: &str = "B01BOT00001";
 const USERS: &str = "slack_users";
 const CHANNELS: &str = "slack_channels";
 const MESSAGES: &str = "slack_messages";

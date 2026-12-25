@@ -179,7 +179,7 @@ impl Mutation {
         let now = timestamp(world.now());
         let mut issue = Issue {
             id: String::new(),
-            url: format!("https://linear.app/twingym/issue/{identifier}"),
+            url: format!("https://linear.app/acme/issue/{identifier}"),
             identifier,
             number,
             title: input.title,
@@ -344,7 +344,7 @@ impl Mutation {
         let slug_id = id.replace('-', "")[22..].to_owned();
         let now = timestamp(world.now());
         let project = Project {
-            url: format!("https://linear.app/twingym/project/{slug_id}"),
+            url: format!("https://linear.app/acme/project/{slug_id}"),
             id,
             slug_id,
             name: input.name,

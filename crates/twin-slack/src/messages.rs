@@ -38,7 +38,7 @@ pub(crate) fn post(world: &World, params: &Params, caller: &str) -> Result<Value
     }
     world.put(MESSAGES, &id, &record)?;
     emit(world, "message", &record)?;
-    if text.is_some_and(|text| text.contains("<@U_TWINGYM_BOT>")) {
+    if text.is_some_and(|text| text.contains(&format!("<@{BOT_USER}>"))) {
         emit(world, "app_mention", &record)?;
     }
     Ok(message_response(&record, wire_message(&record)))
@@ -158,7 +158,7 @@ pub(crate) fn permalink(world: &World, params: &Params) -> Result<Value> {
     let ts = params.required("message_ts")?;
     locate(&channel_messages(world, channel_id)?, ts)?;
     let permalink = format!(
-        "https://twingym.slack.com/archives/{channel_id}/p{}",
+        "https://acme.slack.com/archives/{channel_id}/p{}",
         ts.replace('.', "")
     );
     Ok(json!({"ok": true, "channel": channel_id, "permalink": permalink}))
@@ -266,7 +266,7 @@ fn emit(world: &World, event_type: &str, record: &Value) -> Result<()> {
         SERVICE,
         event_type,
         &json!({
-            "type": "event_callback", "team_id": TEAM_ID, "api_app_id": "A_TWINGYM",
+            "type": "event_callback", "team_id": TEAM_ID, "api_app_id": "A01APP00001",
             "event_id": world.next_id("Ev"), "event_time": world.now(), "event": event
         }),
     )?;

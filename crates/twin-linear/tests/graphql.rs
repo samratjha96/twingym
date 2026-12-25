@@ -1136,7 +1136,7 @@ async fn delivers_issue_and_comment_webhooks_with_committed_issue_fields() {
     })).await;
     let comment = &commented["commentCreate"]["comment"];
     let issue_url = format!(
-        "https://linear.app/twingym/issue/{}",
+        "https://linear.app/acme/issue/{}",
         created["identifier"].as_str().unwrap()
     );
     let comment_url = format!("{issue_url}#comment-{}", id(comment));
@@ -1174,13 +1174,19 @@ async fn delivers_issue_and_comment_webhooks_with_committed_issue_fields() {
     assert_eq!(comment_data["body"], comment["body"]);
 
     let mut received = Vec::new();
+    let mut delivery_ids = std::collections::HashSet::new();
     for _ in 0..queued.len() {
         let (headers, body) = tokio::time::timeout(Duration::from_secs(5), deliveries.recv())
             .await
             .expect("webhook did not reach the loopback receiver")
             .unwrap();
-        assert_eq!(headers["x-twingym-service"], "linear");
-        assert_eq!(headers["x-twingym-event"], body["type"].as_str().unwrap());
+        assert_eq!(headers["user-agent"], "Linear-Webhook/1.0");
+        assert_eq!(headers["linear-event"], body["type"].as_str().unwrap());
+        let delivery_id = headers["linear-delivery"].to_str().unwrap().to_string();
+        assert!(
+            delivery_ids.insert(delivery_id),
+            "duplicate linear-delivery"
+        );
         assert!(headers.contains_key("linear-signature"));
         received.push(body);
     }

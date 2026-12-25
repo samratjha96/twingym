@@ -92,7 +92,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
         state: "started".into(),
         color: "#5e6ad2".into(),
         slug_id: "release-readiness".into(),
-        url: "https://linear.app/twingym/project/release-readiness".into(),
+        url: "https://linear.app/acme/project/release-readiness".into(),
         team_ids: vec![team.id.clone()],
         created_at: stamped.clone(),
         updated_at: stamped.clone(),
@@ -224,7 +224,7 @@ pub(crate) fn engineering_sprint(world: &World) -> Result<Value, CoreError> {
         let identifier = format!("ENG-{number}");
         let issue = Issue {
             id: id(world),
-            url: format!("https://linear.app/twingym/issue/{identifier}"),
+            url: format!("https://linear.app/acme/issue/{identifier}"),
             identifier,
             number,
             title: title.into(),

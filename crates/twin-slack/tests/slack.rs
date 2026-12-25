@@ -17,8 +17,8 @@ use tower::ServiceExt;
 use twin_slack::SlackTwin;
 use twingym_core::{ChaosConfig, Twin, World, build_app};
 
-const BOT: &str = "U_TWINGYM_BOT";
-const TEAM: &str = "T_TWINGYM";
+const BOT: &str = "U01BOT00001";
+const TEAM: &str = "T01ACME0001";
 const INCIDENTS: &str = "C_INCIDENTS";
 const TOKEN: &str = "Bearer xoxb-test";
 
@@ -119,8 +119,8 @@ async fn auth_and_parameter_formats_work_on_both_routes() {
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(
             body,
-            json!({"ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym",
-            "user": "twingym-bot", "team_id": TEAM, "user_id": BOT, "bot_id": "B_TWINGYM_BOT"})
+            json!({"ok": true, "url": "https://acme.slack.com/", "team": "Acme",
+            "user": "acme-bot", "team_id": TEAM, "user_id": BOT, "bot_id": "B01BOT00001"})
         );
     }
     let (status, _, body) = app
@@ -197,12 +197,12 @@ async fn incident_actions_respect_identity_and_keep_private_feedback_out_of_hist
     let app = App::new();
     let seed = app.seed().await;
     let maya = app
-        .success("users.lookupByEmail", json!({"email": "Maya@twingym.test"}))
+        .success("users.lookupByEmail", json!({"email": "Maya@acme.test"}))
         .await;
     assert_eq!(maya["user"]["id"], "U_MAYA");
     app.error(
         "users.lookupByEmail",
-        json!({"email": "missing@twingym.test"}),
+        json!({"email": "missing@acme.test"}),
         "users_not_found",
     )
     .await;
@@ -216,7 +216,7 @@ async fn incident_actions_respect_identity_and_keep_private_feedback_out_of_hist
     assert_eq!(
         permalink["permalink"],
         format!(
-            "https://twingym.slack.com/archives/{INCIDENTS}/p{}",
+            "https://acme.slack.com/archives/{INCIDENTS}/p{}",
             ts.replace('.', "")
         )
     );
@@ -494,7 +494,7 @@ async fn incident_fixture_exposes_people_channels_and_thread_timeline() {
         1
     );
     let bot = app.success("users.info", json!({"user": BOT})).await;
-    assert_eq!(bot["user"]["profile"]["display_name"], "twingym-bot");
+    assert_eq!(bot["user"]["profile"]["display_name"], "acme-bot");
     app.error("users.info", json!({"user": "U_UNKNOWN"}), "user_not_found")
         .await;
 
@@ -833,7 +833,7 @@ async fn delivers_slack_events_after_commit_even_if_the_response_fails() {
         .post(
             "chat.postMessage",
             json!({"channel": INCIDENTS, "thread_ts": thread,
-        "text": "<@U_TWINGYM_BOT> inspect checkout"}),
+        "text": "<@U01BOT00001> inspect checkout"}),
         )
         .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -875,8 +875,14 @@ async fn delivers_slack_events_after_commit_even_if_the_response_fails() {
             .await
             .expect("received webhook")
             .unwrap();
-        assert_eq!(headers["x-twingym-service"], "slack");
-        let event_type = headers["x-twingym-event"].to_str().unwrap().to_owned();
+        assert!(
+            headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .starts_with("Slackbot")
+        );
+        assert!(!headers.contains_key("x-twingym-service"));
+        let event_type = envelope["event"]["type"].as_str().unwrap().to_owned();
         let signature = headers["x-slack-signature"].to_str().unwrap();
         assert_eq!(signature.strip_prefix("v0=").unwrap().len(), 64);
         let slack_ts: i64 = headers["x-slack-request-timestamp"]
@@ -905,7 +911,7 @@ async fn delivers_slack_events_after_commit_even_if_the_response_fails() {
         );
         assert!(events.insert(key, envelope).is_none());
     }
-    let text = "<@U_TWINGYM_BOT> inspect checkout";
+    let text = "<@U01BOT00001> inspect checkout";
     let mention = &events[&("app_mention".into(), text.into())];
     let message = &events[&("message".into(), text.into())];
     assert_ne!(mention["event_id"], message["event_id"]);

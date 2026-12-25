@@ -35,7 +35,7 @@ pub(crate) fn incident_room(world: &World) -> Result<Value, CoreError> {
         }
     }
     let users = [
-        (BOT_USER, "twingym-bot", "TwinGym Bot"),
+        (BOT_USER, "acme-bot", "Acme Bot"),
         ("U_MAYA", "maya", "Maya Chen"),
         ("U_ELI", "eli", "Eli Reed"),
         ("U_PRIYA", "priya", "Priya Shah"),
@@ -46,7 +46,7 @@ pub(crate) fn incident_room(world: &World) -> Result<Value, CoreError> {
         let mut user = json!({
             "id": id, "team_id": TEAM_ID, "name": name, "real_name": real_name,
             "deleted": false, "is_bot": is_bot, "is_app_user": false,
-            "profile": {"real_name": real_name, "display_name": name, "email": format!("{name}@twingym.test")}
+            "profile": {"real_name": real_name, "display_name": name, "email": format!("{name}@acme.test")}
         });
         if is_bot {
             user["profile"]["bot_id"] = json!(BOT_ID);

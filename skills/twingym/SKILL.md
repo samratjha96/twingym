@@ -121,7 +121,7 @@ subscribe it via `register_webhook`:
 - GitHub: `{"service": "github", "url": "http://127.0.0.1:9000/github", "events": ["issues", "pull_request"], "secret": "gh_sec"}`
 - Stripe: `{"service": "stripe", "url": "http://127.0.0.1:9000/stripe", "events": ["invoice.paid", "charge.refunded"], "secret": "whsec_local"}`
 
-Trigger a Linear `issueCreate` or Slack `<@U_TWINGYM_BOT>` message (use a
+Trigger a Linear `issueCreate` or Slack `<@U01BOT00001>` message (use a
 human user token like `Authorization: Bearer xoxp-U_ALICE` so the message is
 authored by a human without `bot_id`), and TwinGym signs (with wall-clock
 timestamps compatible with official Stripe, GitHub, Linear, and Slack verifiers)

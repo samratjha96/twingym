@@ -1542,9 +1542,11 @@ trace!(
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(
-                headers["x-twingym-event"].to_str().unwrap(),
-                payload["type"]
+            assert!(
+                headers["user-agent"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("Stripe/")
             );
             assert!(
                 headers["stripe-signature"]
@@ -1916,7 +1918,12 @@ trace!(renewal_decline_retry_and_period_end_cancellation, |t| {
                 .unwrap()
                 .contains(",v1=")
         );
-        assert_eq!(headers["x-twingym-event"].to_str().unwrap(), event["type"]);
+        assert!(
+            headers["user-agent"]
+                .to_str()
+                .unwrap()
+                .starts_with("Stripe/")
+        );
         assert_eq!(
             ok(t.api.stripe("GET", &format!("/v1/events/{}", id(&event)))).await,
             event

@@ -293,7 +293,7 @@ fn call(world: &World, method: &str, params: &Params, caller: &str) -> Result<Va
         "auth.test" => {
             if caller == BOT_USER {
                 Ok(json!({
-                    "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": "twingym-bot",
+                    "ok": true, "url": "https://acme.slack.com/", "team": "Acme", "user": "acme-bot",
                     "team_id": TEAM_ID, "user_id": BOT_USER, "bot_id": BOT_ID
                 }))
             } else {
@@ -302,7 +302,7 @@ fn call(world: &World, method: &str, params: &Params, caller: &str) -> Result<Va
                     .and_then(|u| u["name"].as_str().map(str::to_owned))
                     .unwrap_or_else(|| caller.to_lowercase());
                 Ok(json!({
-                    "ok": true, "url": "https://twingym.slack.com/", "team": "TwinGym", "user": user_name,
+                    "ok": true, "url": "https://acme.slack.com/", "team": "Acme", "user": user_name,
                     "team_id": TEAM_ID, "user_id": caller
                 }))
             }
