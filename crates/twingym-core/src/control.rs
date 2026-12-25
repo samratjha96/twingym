@@ -47,11 +47,43 @@ pub fn control_router(state: ControlState) -> Router {
         .with_state(state)
 }
 
+fn is_cross_site_browser_request(req: &Request) -> bool {
+    if matches!(
+        req.headers()
+            .get("sec-fetch-site")
+            .and_then(|v| v.to_str().ok()),
+        Some("cross-site")
+    ) {
+        return true;
+    }
+    let Some(origin) = req.headers().get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let origin_authority = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+        .map(|rest| rest.split('/').next().unwrap_or(rest));
+    let host = req.headers().get(http::header::HOST).and_then(|v| v.to_str().ok());
+    match (origin_authority, host) {
+        (Some(orig), Some(host)) => !orig.eq_ignore_ascii_case(host),
+        _ => true,
+    }
+}
+
 async fn require_admin(
     State(state): State<ControlState>,
     req: Request,
     next: Next,
 ) -> Response {
+    if !matches!(*req.method(), http::Method::GET | http::Method::HEAD)
+        && is_cross_site_browser_request(&req)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "cross-site control request rejected"})),
+        )
+            .into_response();
+    }
     if let Some(expected) = &state.admin_token {
         let provided = req
             .headers()

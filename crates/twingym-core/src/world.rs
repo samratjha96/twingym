@@ -106,14 +106,14 @@ impl World {
     }
 
     pub fn next_id(&self, prefix: &str) -> String {
-        let mut guard = self.inner.lock().unwrap();
-        guard.id_counter += 1;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.id_counter = guard.id_counter.wrapping_add(1);
         format!("{prefix}_{:016x}", guard.id_counter)
     }
 
     pub fn next_seq(&self) -> u64 {
-        let mut guard = self.inner.lock().unwrap();
-        guard.id_counter += 1;
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.id_counter = guard.id_counter.wrapping_add(1);
         guard.id_counter
     }
 
@@ -217,7 +217,8 @@ impl World {
     }
 
     pub fn set_chaos(&self, service: &str, config: ChaosConfig) {
-        let mut guard = self.inner.lock().unwrap();
+        let _op = self.lock_op();
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .chaos
             .insert(service.to_string(), ChaosState::new(config));
@@ -394,6 +395,17 @@ impl World {
     }
 
     pub fn import_pod(&self, pod: &WorldPod) -> Result<(), CoreError> {
+        if pod.version != 1 {
+            return Err(CoreError::InvalidArgument(format!(
+                "unsupported pod version: {}",
+                pod.version
+            )));
+        }
+        if pod.id_counter == u64::MAX {
+            return Err(CoreError::InvalidArgument(
+                "pod id_counter out of range".to_string(),
+            ));
+        }
         let _op = self.lock_op();
         let fresh = deserialize_pod_database(&pod.db_bytes)?;
         let resources = self.inner.lock().unwrap_or_else(|e| e.into_inner()).resources.clone();
@@ -980,5 +992,37 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(world.get("dummy_items", "keep").unwrap().is_some());
         assert_eq!(world.list("dummy_items").unwrap().len(), 2);
+
+        // Cross-site browser POST to /_twin/reset is rejected with 403
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/_twin/reset")
+                    .header("host", "127.0.0.1:5110")
+                    .header("origin", "https://evil.example")
+                    .header("sec-fetch-site", "cross-site")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(world.get("dummy_items", "keep").unwrap().is_some());
+
+        // Unsupported pod version or u64::MAX id_counter is rejected
+        let (_, mut pod) = control_request(&app, "GET", "/_twin/pod/export", Value::Null).await;
+        pod["version"] = json!(999);
+        assert_eq!(
+            control_request(&app, "POST", "/_twin/pod/import", pod.clone()).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        pod["version"] = json!(1);
+        pod["id_counter"] = json!(u64::MAX);
+        assert_eq!(
+            control_request(&app, "POST", "/_twin/pod/import", pod).await.0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }
