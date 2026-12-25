@@ -50,7 +50,9 @@ fn default_twins() -> Vec<Arc<dyn Twin>> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Logs go to stderr: stdout carries JSON-RPC for `twingym mcp`.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "twingym=info".into()),
