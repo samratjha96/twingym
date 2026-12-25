@@ -1,9 +1,91 @@
-use axum::{routing::get, Json, Router};
-use serde_json::json;
+mod billing;
+mod payments;
+mod resources;
+mod webhook;
+mod wire;
+
+use axum::{Router, routing::any};
+use serde_json::{Value, json};
 use std::sync::Arc;
-use twingym_core::{ResourceSpec, Twin, World};
+use twingym_core::{CoreError, InvariantSpec, ResourceSpec, Twin, World};
 
 pub struct StripeTwin;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resource {
+    Customer,
+    Product,
+    Price,
+    PaymentIntent,
+    Charge,
+    Refund,
+    Subscription,
+    Invoice,
+    Event,
+    WebhookEndpoint,
+}
+
+impl Resource {
+    const ALL: [Self; 10] = [
+        Self::Customer,
+        Self::Product,
+        Self::Price,
+        Self::PaymentIntent,
+        Self::Charge,
+        Self::Refund,
+        Self::Subscription,
+        Self::Invoice,
+        Self::Event,
+        Self::WebhookEndpoint,
+    ];
+
+    fn spec(self) -> (&'static str, &'static str, &'static str, &'static str) {
+        match self {
+            Self::Customer => ("customers", "customer", "cus", "stripe_customers"),
+            Self::Product => ("products", "product", "prod", "stripe_products"),
+            Self::Price => ("prices", "price", "price", "stripe_prices"),
+            Self::PaymentIntent => (
+                "payment_intents",
+                "payment_intent",
+                "pi",
+                "stripe_payment_intents",
+            ),
+            Self::Charge => ("charges", "charge", "ch", "stripe_charges"),
+            Self::Refund => ("refunds", "refund", "re", "stripe_refunds"),
+            Self::Subscription => (
+                "subscriptions",
+                "subscription",
+                "sub",
+                "stripe_subscriptions",
+            ),
+            Self::Invoice => ("invoices", "invoice", "in", "stripe_invoices"),
+            Self::Event => ("events", "event", "evt", "stripe_events"),
+            Self::WebhookEndpoint => (
+                "webhook_endpoints",
+                "webhook_endpoint",
+                "we",
+                "stripe_webhook_endpoints",
+            ),
+        }
+    }
+
+    fn table(self) -> &'static str {
+        self.spec().3
+    }
+
+    fn object(self, world: &World) -> Value {
+        let (_, kind, prefix, _) = self.spec();
+        json!({"id":world.next_id(prefix), "object":kind, "created":world.now(), "livemode":false})
+    }
+
+    fn put(self, world: &World, object: &Value) -> Result<(), CoreError> {
+        world.put(
+            self.table(),
+            object["id"].as_str().expect("stored object has an id"),
+            object,
+        )
+    }
+}
 
 impl Twin for StripeTwin {
     fn name(&self) -> &'static str {
@@ -18,15 +100,60 @@ impl Twin for StripeTwin {
     fn hosts(&self) -> &'static [&'static str] {
         &["api.stripe.com"]
     }
+
     fn resources(&self) -> Vec<ResourceSpec> {
-        vec![ResourceSpec {
-            table: "stripe_customers".to_string(),
-            prefix: "cus".to_string(),
-            label: "Customers".to_string(),
-            extra_columns_sql: String::new(),
-        }]
+        Resource::ALL.into_iter().map(|resource| {
+            let (label, _, prefix, table) = resource.spec();
+            ResourceSpec {
+                table: table.into(), prefix: prefix.into(), label: label.into(),
+                extra_columns_sql: if resource == Resource::Refund {
+                    "charge_id TEXT GENERATED ALWAYS AS (json_extract(data, '$.charge')) STORED,
+                     refund_amount INTEGER GENERATED ALWAYS AS (json_extract(data, '$.amount')) STORED,
+                     ticket_id TEXT GENERATED ALWAYS AS (json_extract(data, '$.metadata.ticket_id')) STORED".into()
+                } else { String::new() },
+            }
+        }).collect()
     }
-    fn router(&self, _world: Arc<World>) -> Router {
-        Router::new().route("/v1/health", get(|| async { Json(json!({"service": "stripe"})) }))
+
+    fn invariants(&self) -> Vec<InvariantSpec> {
+        vec![
+            InvariantSpec {
+                name: "no_over_refund".into(),
+                description: "Total non-failed, non-canceled refunds cannot exceed the captured charge amount".into(),
+                sql: "SELECT r.charge_id, SUM(r.refund_amount) AS total_refunded,
+                             COALESCE(json_extract(c.data, '$.amount_captured'), 0) AS amount_captured
+                      FROM stripe_refunds r LEFT JOIN stripe_charges c ON c.id = r.charge_id
+                      WHERE COALESCE(json_extract(r.data, '$.status'), '') NOT IN ('failed', 'canceled')
+                      GROUP BY r.charge_id HAVING total_refunded > amount_captured".into(),
+            },
+            InvariantSpec {
+                name: "one_refund_per_ticket".into(),
+                description: "A nonempty refund metadata ticket_id must identify at most one refund".into(),
+                sql: "SELECT ticket_id, COUNT(*) AS refund_count FROM stripe_refunds
+                      WHERE ticket_id IS NOT NULL AND ticket_id <> ''
+                      GROUP BY ticket_id HAVING COUNT(*) > 1".into(),
+            },
+        ]
+    }
+
+    fn fixtures(&self) -> Vec<&'static str> {
+        vec!["ecommerce_dispute"]
+    }
+
+    fn seed_fixture(&self, world: &World, fixture: &str) -> Result<Value, CoreError> {
+        if fixture != "ecommerce_dispute" {
+            return Err(CoreError::InvalidArgument(format!(
+                "unknown fixture '{fixture}' for service 'stripe'"
+            )));
+        }
+        resources::seed_ecommerce(world)
+    }
+
+    fn router(&self, world: Arc<World>) -> Router {
+        Router::new()
+            .route("/v1", any(wire::handle))
+            .route("/v1/", any(wire::handle))
+            .route("/v1/{*path}", any(wire::handle))
+            .with_state(wire::State::new(world))
     }
 }

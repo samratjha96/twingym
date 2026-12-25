@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow.workspace = true
 axum.workspace = true
 hex.workspace = true
 hmac.workspace = true
@@ -16,3 +15,6 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 twingym-core = { path = "../twingym-core" }
+
+[dev-dependencies]
+anyhow.workspace = true
