@@ -62,16 +62,19 @@ pub struct World {
 
 impl World {
     pub fn new(twins: &[Arc<dyn Twin>]) -> Result<Self, CoreError> {
-        let mut resources = Vec::new();
-        for twin in twins {
-            resources.extend(twin.resources());
-        }
+        Self::empty(
+            twins.iter().flat_map(|twin| twin.resources()).collect(),
+            DEFAULT_INITIAL_TIME,
+        )
+    }
+
+    fn empty(resources: Vec<ResourceSpec>, clock: i64) -> Result<Self, CoreError> {
         let conn = Connection::open_in_memory()?;
         init_schema(&conn, &resources)?;
         Ok(Self {
             inner: Mutex::new(WorldInner {
                 conn,
-                clock: DEFAULT_INITIAL_TIME,
+                clock,
                 id_counter: 0,
                 chaos: HashMap::new(),
                 snapshots: HashMap::new(),
@@ -417,15 +420,21 @@ impl World {
     }
 
     pub fn reset(&self, initial_time: Option<i64>) -> Result<(), CoreError> {
-        let mut guard = self.inner.lock().unwrap();
-        let conn = Connection::open_in_memory()?;
-        init_schema(&conn, &guard.resources)?;
-        guard.conn = conn;
-        guard.clock = initial_time.unwrap_or(DEFAULT_INITIAL_TIME);
-        guard.id_counter = 0;
-        guard.chaos.clear();
-        guard.snapshots.clear();
+        self.commit_reset(self.prepare_reset(initial_time)?);
         Ok(())
+    }
+
+    pub(crate) fn prepare_reset(&self, initial_time: Option<i64>) -> Result<Self, CoreError> {
+        let resources = self.inner.lock().unwrap().resources.clone();
+        Self::empty(resources, initial_time.unwrap_or(DEFAULT_INITIAL_TIME))
+    }
+
+    pub(crate) fn commit_reset(&self, replacement: Self) {
+        let mut replacement = replacement.inner.into_inner().unwrap();
+        let mut live = self.inner.lock().unwrap();
+        // Keep snapshot IDs unique across resets, even though the snapshots are cleared.
+        replacement.snapshot_seq = live.snapshot_seq;
+        std::mem::swap(&mut *live, &mut replacement);
     }
 }
 
@@ -526,9 +535,102 @@ mod tests {
                 extra_columns_sql: String::new(),
             }]
         }
+        fn fixtures(&self) -> Vec<&'static str> {
+            vec!["seeded", "fails_after_write"]
+        }
+        fn seed_fixture(&self, world: &World, fixture: &str) -> Result<Value, CoreError> {
+            if !self.fixtures().contains(&fixture) {
+                return Err(CoreError::InvalidArgument(fixture.into()));
+            }
+            let id = world.next_id("itm");
+            let row = serde_json::json!({"id": id, "fixture": fixture});
+            world.put("dummy_items", &id, &row)?;
+            if fixture == "fails_after_write" {
+                return Err(CoreError::InvalidArgument("seed failed".into()));
+            }
+            Ok(row)
+        }
         fn router(&self, _world: Arc<World>) -> axum::Router {
             axum::Router::new()
         }
+    }
+
+    #[tokio::test]
+    async fn reset_only_replaces_world_after_fixture_succeeds() {
+        use axum::{
+            body,
+            http::{Request, StatusCode},
+        };
+        use serde_json::json;
+        use tower::ServiceExt;
+
+        let twins: Vec<Arc<dyn Twin>> = vec![Arc::new(DummyTwin)];
+        let world = Arc::new(World::new(&twins).unwrap());
+        let app = crate::app::build_app(world.clone(), twins, None);
+        let post = |path, payload: Value| {
+            let app = app.clone();
+            async move {
+                let request = Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(body::Body::from(payload.to_string()))
+                    .unwrap();
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let bytes = body::to_bytes(response.into_body(), 4096).await.unwrap();
+                (status, serde_json::from_slice::<Value>(&bytes).unwrap())
+            }
+        };
+        let original = json!({"id": "saved", "value": 1});
+        world.put("dummy_items", "saved", &original).unwrap();
+        let (status, snapshot) = post("/_twin/snapshot", json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let current = json!({"id": "saved", "value": 2});
+
+        for (payload, expected) in [
+            (
+                json!({"service": "dummy", "fixture": "bogus"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"service": "missing", "fixture": "seeded"}),
+                StatusCode::NOT_FOUND,
+            ),
+            (json!({"service": "missing"}), StatusCode::NOT_FOUND),
+            (
+                json!({"fixture": "fails_after_write"}),
+                StatusCode::BAD_REQUEST,
+            ),
+        ] {
+            world.put("dummy_items", "saved", &current).unwrap();
+            let live_clock = world.advance_clock(60);
+            let (status, _) = post("/_twin/reset", payload.clone()).await;
+            assert_eq!(status, expected, "{payload}");
+            let live_rows = world.list("dummy_items").unwrap();
+            let clock_after_reset = world.now();
+            let (status, result) = post("/_twin/restore", snapshot.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{payload}: {result}");
+            assert_eq!(live_rows, vec![current.clone()], "{payload}");
+            assert_eq!(clock_after_reset, live_clock, "{payload}");
+            assert_eq!(world.list("dummy_items").unwrap(), vec![original.clone()]);
+            assert_eq!(world.now(), DEFAULT_INITIAL_TIME);
+        }
+
+        let (status, result) = post(
+            "/_twin/reset",
+            json!({"fixture": "seeded", "initial_time": 42}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["clock"], 42);
+        assert_eq!(result["seeded"]["fixture"], "seeded");
+        assert_eq!(
+            world.list("dummy_items").unwrap(),
+            vec![result["seeded"].clone()]
+        );
+        assert_eq!(
+            post("/_twin/restore", snapshot).await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 
     #[test]

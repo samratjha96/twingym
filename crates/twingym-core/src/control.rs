@@ -1,4 +1,5 @@
 use crate::chaos::ChaosConfig;
+use crate::error::CoreError;
 use crate::twin::Twin;
 use crate::world::{World, WorldPod};
 use axum::extract::{Query, Request, State};
@@ -144,32 +145,53 @@ async fn reset_world(
     body: Option<Json<ResetReq>>,
 ) -> Response {
     let req = body.map(|b| b.0).unwrap_or_default();
-    if let Err(e) = state.world.reset(req.initial_time) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
-            .into_response();
-    }
-    let mut seeded = Value::Null;
-    if let Some(fixture) = req.fixture {
-        let svc_name = req
-            .service
-            .or_else(|| state.twin_order.first().cloned())
-            .unwrap_or_default();
-        let Some(twin) = state.twins.get(&svc_name) else {
+    let twin = if req.service.is_some() || req.fixture.is_some() {
+        let name = req.service.as_ref().or_else(|| state.twin_order.first());
+        let Some(twin) = name.and_then(|name| state.twins.get(name)) else {
+            let name = name.map(String::as_str).unwrap_or_default();
             return (
                 StatusCode::NOT_FOUND,
-                Json(json!({"error": format!("unknown service '{svc_name}'")})),
+                Json(json!({"error": format!("unknown service '{name}'")})),
             )
-                .into_response();
+            .into_response();
         };
-        match twin.seed_fixture(&state.world, &fixture) {
-            Ok(v) => seeded = v,
-            Err(e) => {
-                return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
-                    .into_response()
-            }
+        Some(twin)
+    } else {
+        None
+    };
+    let seed = twin.zip(req.fixture.as_deref());
+    if let Some((twin, fixture)) = seed {
+        if !twin.fixtures().contains(&fixture) {
+            let name = twin.name();
+            let error = CoreError::InvalidArgument(format!(
+                "unknown fixture '{fixture}' for service '{name}'"
+            ));
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": error.to_string()})))
+                .into_response();
         }
     }
-    Json(json!({"ok": true, "clock": state.world.now(), "seeded": seeded})).into_response()
+
+    // Seed a separate world so a partial seed can never reach the live one.
+    let replacement = match state.world.prepare_reset(req.initial_time) {
+        Ok(world) => world,
+        Err(e) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()})))
+                .into_response();
+        }
+    };
+    let seeded = match seed {
+        Some((twin, fixture)) => match twin.seed_fixture(&replacement, fixture) {
+            Ok(value) => value,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({"error": e.to_string()})))
+                    .into_response();
+            }
+        },
+        None => Value::Null,
+    };
+    let clock = replacement.now();
+    state.world.commit_reset(replacement);
+    Json(json!({"ok": true, "clock": clock, "seeded": seeded})).into_response()
 }
 
 async fn create_snapshot(State(state): State<ControlState>) -> Response {
