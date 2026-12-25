@@ -1,8 +1,8 @@
 use crate::{
+    branches,
     http_api::{ApiError, Context, Result, created, ok},
     issues::scoped,
     model::*,
-    pulls::ref_sha,
 };
 use axum::response::Response;
 use serde_json::{Value, json};
@@ -43,10 +43,11 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
 pub fn list(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let reference = cx.param("reference")?;
-    let sha = ref_sha(
-        &repo,
-        reference.strip_prefix("refs/heads/").unwrap_or(reference),
-    );
+    let sha = if reference.starts_with("refs/") {
+        branches::ref_commit(cx.world, &repo, reference)?
+    } else {
+        branches::head(cx.world, &repo, reference)?
+    };
     let name = cx.query("check_name");
     let status = cx.query("status");
     let filter = cx.query("filter").unwrap_or_else(|| "latest".into());
@@ -58,7 +59,9 @@ pub fn list(cx: &Context<'_>) -> Result<Response> {
         .items(cx.world, CHECKS)?
         .into_iter()
         .rev()
-        .filter(|v| v["head_sha"] == reference || v["head_sha"] == sha)
+        .filter(|v| {
+            v["head_sha"] == reference || sha.as_ref().is_some_and(|sha| v["head_sha"] == *sha)
+        })
         .filter(|v| name.as_ref().is_none_or(|name| v["name"] == *name))
         .filter(|v| filter == "all" || names.insert(v["name"].as_str().unwrap().to_owned()))
         .filter(|v| status.as_ref().is_none_or(|status| v["status"] == *status))

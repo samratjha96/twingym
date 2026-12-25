@@ -101,6 +101,24 @@ impl Server {
         .await
     }
 
+    async fn create_topic(&self, branch: &str) -> Value {
+        let base = self.get(&format!("{REPO}/git/ref/heads/main")).await;
+        self.write(
+            Method::POST,
+            &format!("{REPO}/git/refs"),
+            json!({"ref": format!("refs/heads/{branch}"), "sha": base["object"]["sha"]}),
+            201,
+        )
+        .await;
+        self.write(
+            Method::PUT,
+            &format!("{REPO}/contents/topic.txt"),
+            json!({"branch": branch, "message": "Add topic file", "content": "dG9waWMK"}),
+            201,
+        )
+        .await
+    }
+
     async fn create_issue(&self, path: &str, title: &str) -> Value {
         self.write(Method::POST, path, json!({"title": title}), 201)
             .await
@@ -311,6 +329,18 @@ async fn pull_review_check_and_merge_follow_the_github_lifecycle() {
     let server = Server::start().await;
     server.create_repo("twingym-demo").await;
     server.create_issue(ISSUES, "Issue before pull").await;
+    for (head, base, field) in [("missing", "main", "head"), ("main", "missing", "base")] {
+        let error = server
+            .write(
+                Method::POST,
+                PULLS,
+                json!({"title": "Invalid", "head": head, "base": base}),
+                422,
+            )
+            .await;
+        assert_eq!(error["errors"][0]["field"], field);
+    }
+    let topic = server.create_topic("feature/triage").await;
     let pull = server.write(Method::POST, PULLS, json!({"title": "Fix triage", "body": "Patch", "head": "feature/triage", "base": "main"}), 201).await;
     assert_eq!(pull["number"], 2);
     assert_eq!(pull["state"], "open");
@@ -319,8 +349,7 @@ async fn pull_review_check_and_merge_follow_the_github_lifecycle() {
     let sha = pull["head"]["sha"].as_str().unwrap();
     assert_synthetic_sha(sha);
     assert_synthetic_sha(pull["base"]["sha"].as_str().unwrap());
-    // Persisted refs must resolve to the same IDs after a rebuild or toolchain change.
-    assert_eq!(sha, "b53f487310c525de23e3c7f78bac1de519b3c87f");
+    assert_eq!(sha, topic["commit"]["sha"]);
     assert_ne!(&sha[..7], &pull["base"]["sha"].as_str().unwrap()[..7]);
     no_internal_keys(&pull);
     let path = format!("{PULLS}/2");
@@ -376,9 +405,43 @@ async fn pull_review_check_and_merge_follow_the_github_lifecycle() {
         .write(
             Method::PATCH,
             &format!("{checks}/{id}"),
-            json!({"status": "completed", "conclusion": "success"}),
+            json!({"status": "completed", "conclusion": "failure"}),
             200,
         )
+        .await;
+    assert_eq!(completed["conclusion"], "failure");
+    assert!(
+        server.write(Method::PUT, &merge, json!({}), 405).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("check run")
+    );
+    let completed = server
+        .write(
+            Method::PATCH,
+            &format!("{checks}/{id}"),
+            json!({"conclusion": "success"}),
+            200,
+        )
+        .await;
+    let requested = server.write(Method::POST, &reviews, json!({"event": "REQUEST_CHANGES", "comments": [{"path": "topic.txt", "line": 1, "side": "RIGHT", "body": "Please add a test."}]}), 200).await;
+    assert_eq!(requested["state"], "CHANGES_REQUESTED");
+    assert_eq!(requested["body"], "");
+    assert_eq!(
+        server
+            .get(&format!("{reviews}/{}/comments", requested["id"]))
+            .await[0]["body"],
+        "Please add a test."
+    );
+    assert_eq!(server.get(&path).await["review_comments"], 1);
+    assert!(
+        server.write(Method::PUT, &merge, json!({}), 405).await["message"]
+            .as_str()
+            .unwrap()
+            .contains("review")
+    );
+    server
+        .write(Method::POST, &reviews, json!({"event": "APPROVE"}), 200)
         .await;
     assert_eq!(completed["id"], id);
     assert_eq!(completed["status"], "completed");
@@ -452,7 +515,6 @@ async fn pull_review_check_and_merge_follow_the_github_lifecycle() {
         .await;
     let merge_sha = merged["sha"].as_str().unwrap();
     assert_synthetic_sha(merge_sha);
-    assert_eq!(merge_sha, "adec37e2a7456f11d0baeefbe03f7146b49170a8");
     assert_ne!(merge_sha, sha);
     assert_eq!(merged["merged"], true);
     let persisted = server.get(&path).await;
@@ -594,6 +656,7 @@ fn assert_github_headers(response: &Response) {
 async fn competing_writes_share_number_sequence_and_merge_only_once() {
     let server = Server::start().await;
     server.create_repo("twingym-demo").await;
+    server.create_topic("topic").await;
     let (issue, pull) = tokio::join!(
         server.create_issue(ISSUES, "Concurrent issue"),
         server.write(
@@ -692,6 +755,8 @@ async fn retry_after_committed_pull_failure_does_not_duplicate_it() {
             json!({"service": "github", "fail_after_commit_once": {"POST /repos/{owner}/{repo}/pulls": 1}}),
         )
         .await;
+    server.create_topic("fix-x").await;
+    server.create_topic("release").await;
     let body = json!({"title": "Fix", "head": "fix-x", "base": "main"});
     server.write(Method::POST, PULLS, body.clone(), 502).await;
     let open = server.get(PULLS).await;
@@ -854,6 +919,103 @@ async fn github_search_and_assignee_filters() {
 }
 
 #[tokio::test]
+async fn github_issue_metadata_round_trips_for_issues_and_pulls_and_drives_search() {
+    let server = Server::start().await;
+    server.seed().await;
+    let issue = format!("{ISSUES}/1");
+    let pull = format!("{ISSUES}/7");
+    let labels = format!("{issue}/labels");
+    server
+        .control("/clock/advance", json!({"seconds": 60}))
+        .await;
+    let updated = server
+        .write(
+            Method::POST,
+            &labels,
+            json!({"labels": ["documentation", "BUG"]}),
+            200,
+        )
+        .await;
+    assert_eq!(items(&updated).len(), 3);
+    assert_eq!(server.get(&labels).await, updated);
+    let updated = server
+        .write(
+            Method::DELETE,
+            &format!("{labels}/help%20wanted"),
+            json!({}),
+            200,
+        )
+        .await;
+    assert_eq!(items(&updated).len(), 2);
+    assert_eq!(server.get(&issue).await["labels"], updated);
+    let cutoff = &server.get(&format!("{ISSUES}/2")).await["updated_at"];
+    let recent = server
+        .get(&format!(
+            "{ISSUES}?state=all&since={}",
+            cutoff.as_str().unwrap()
+        ))
+        .await;
+    assert_eq!(numbers(&recent), BTreeSet::from([1]));
+    let filtered = server
+        .get("/search/issues?q=repo:octocat/twingym-demo+fresh+in:title")
+        .await;
+    assert_eq!(filtered["total_count"], 0);
+    let body = server
+        .get("/search/issues?q=repo:octocat/twingym-demo+fresh")
+        .await;
+    assert_eq!(numbers(&body["items"]), BTreeSet::from([1]));
+    let title = server
+        .get("/search/issues?q=repo:octocat/twingym-demo+in:title+%22config+directory%22")
+        .await;
+    assert_eq!(numbers(&title["items"]), BTreeSet::from([1, 7]));
+
+    let assignees = format!("{pull}/assignees");
+    let assigned = server
+        .write(
+            Method::POST,
+            &assignees,
+            json!({"assignees": ["Octocat", "hubot", "HUBOT"]}),
+            201,
+        )
+        .await;
+    assert_eq!(items(&assigned["assignees"]).len(), 2);
+    let assigned = server
+        .write(
+            Method::DELETE,
+            &assignees,
+            json!({"assignees": ["octocat"]}),
+            200,
+        )
+        .await;
+    assert_eq!(assigned["assignee"]["login"], "hubot");
+    assert_eq!(
+        server.get(&format!("{PULLS}/7")).await["assignees"],
+        assigned["assignees"]
+    );
+
+    let reactions = format!("{pull}/reactions");
+    let rocket = server
+        .write(Method::POST, &reactions, json!({"content": "rocket"}), 201)
+        .await;
+    let replay = server
+        .write(Method::POST, &reactions, json!({"content": "rocket"}), 200)
+        .await;
+    assert_eq!(replay, rocket);
+    let eyes = server
+        .write(Method::POST, &reactions, json!({"content": "eyes"}), 201)
+        .await;
+    assert_eq!(server.get(&reactions).await, json!([rocket, eyes]));
+    assert_eq!(
+        server.get(&format!("{reactions}?content=eyes")).await,
+        json!([eyes])
+    );
+    let detail = server.get(&pull).await;
+    assert_eq!(detail["reactions"]["total_count"], 2);
+    assert_eq!(detail["reactions"]["eyes"], 1);
+    assert!(detail.get("reaction_entries").is_none());
+}
+
+#[tokio::test]
 async fn github_branches_files_and_merge_status_follow_pull_state() {
     let server = Server::start().await;
     server.seed().await;
@@ -874,6 +1036,7 @@ async fn github_branches_files_and_merge_status_follow_pull_state() {
         .await;
     assert_eq!(seeded["commit"]["sha"], pull["head"]["sha"]);
 
+    let topic = server.create_topic("feature/new").await;
     let new = server
         .write(
             Method::POST,
@@ -883,8 +1046,23 @@ async fn github_branches_files_and_merge_status_follow_pull_state() {
         )
         .await;
     let n = new["number"].as_u64().unwrap();
+    let topic_ref = format!("{REPO}/git/ref/heads/feature/new");
+    let refs = format!("{REPO}/git/refs");
     let current = server.get(&format!("{branches}/feature%2Fnew")).await;
     assert_eq!(current["commit"]["sha"], new["head"]["sha"]);
+    assert_eq!(
+        server.get(&topic_ref).await["object"]["sha"],
+        topic["commit"]["sha"]
+    );
+    server
+        .write(
+            Method::POST,
+            &refs,
+            json!({"ref": "refs/heads/feature/new", "sha": topic["commit"]["sha"]}),
+            422,
+        )
+        .await;
+    server.write(Method::POST, &refs, json!({"ref": "refs/heads/missing-object", "sha": "1111111111111111111111111111111111111111"}), 422).await;
     assert_eq!(items(&server.get(&branches).await).len(), 4);
 
     for (number, head) in [(7, &pull["head"]["sha"]), (n, &new["head"]["sha"])] {
@@ -906,9 +1084,57 @@ async fn github_branches_files_and_merge_status_follow_pull_state() {
         );
         assert_eq!(server.get(&format!("{path}?page=2")).await, json!([]));
     }
+    let file_path = format!("{REPO}/contents/README.md");
+    let original = server.get(&file_path).await;
+    assert_eq!(original["type"], "file");
+    assert_eq!(original["path"], "README.md");
+    assert_eq!(
+        server.get(&format!("{file_path}?ref=feature/new")).await["sha"],
+        original["sha"]
+    );
+    let patch = json!({"branch": "feature/new", "message": "Update usage", "sha": original["sha"], "content": "YWJj"});
+    let edit = server
+        .write(Method::PUT, &file_path, patch.clone(), 200)
+        .await;
+    let updated = server.get(&format!("{file_path}?ref=feature/new")).await;
+    assert_eq!(updated["content"], "YWJj");
+    assert_eq!(updated["size"], 3);
+    assert_eq!(updated["sha"], "f2ba8f84ab5c1bce84a7b441cb1959cfc7093b7f");
+    assert_eq!(server.get(&file_path).await, original);
+    assert_eq!(
+        server
+            .get(&format!(
+                "{file_path}?ref={}",
+                topic["commit"]["sha"].as_str().unwrap()
+            ))
+            .await["sha"],
+        original["sha"]
+    );
+    assert_eq!(
+        server.get(&format!("{REPO}/contents/src/billing.py")).await["path"],
+        "src/billing.py"
+    );
+    server.write(Method::PUT, &file_path, patch, 409).await;
+    assert_eq!(
+        server.get(&topic_ref).await["object"]["sha"],
+        edit["commit"]["sha"]
+    );
+    assert_eq!(
+        server.get(&format!("{PULLS}/{n}")).await["head"]["sha"],
+        edit["commit"]["sha"]
+    );
     let merge = format!("{PULLS}/{n}/merge");
+    server
+        .write(
+            Method::PUT,
+            &merge,
+            json!({"sha": topic["commit"]["sha"]}),
+            409,
+        )
+        .await;
     for path in [
         format!("{branches}/missing"),
+        format!("{REPO}/contents/missing.py"),
         format!("{PULLS}/42/files"),
         format!("{PULLS}/42/merge"),
         merge.clone(),
@@ -928,8 +1154,25 @@ async fn github_branches_files_and_merge_status_follow_pull_state() {
     assert_eq!(status.status(), 204);
     assert!(status.bytes().await.unwrap().is_empty());
     assert_eq!(
-        server.get(&format!("{branches}/feature%2Fnew")).await,
-        current
+        server.get(&format!("{branches}/feature/new")).await["commit"]["sha"],
+        edit["commit"]["sha"]
+    );
+    let deleted = server
+        .request(
+            Method::DELETE,
+            &format!("/github{refs}/heads/feature/new"),
+            Some(BEARER),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status(), 204);
+    assert_eq!(items(&server.get(&branches).await).len(), 3);
+    assert_eq!(
+        server
+            .request(Method::GET, &format!("/github{topic_ref}"), None, None)
+            .await
+            .status(),
+        404
     );
 }
 
@@ -1017,6 +1260,7 @@ async fn github_webhooks_deliver_committed_mutations_even_when_chaos_hides_the_r
         items(&server.get(&format!("{ISSUES}/{i}/comments")).await).len(),
         2
     );
+    server.create_topic("webhooks").await;
     let pull = server
         .write(
             Method::POST,

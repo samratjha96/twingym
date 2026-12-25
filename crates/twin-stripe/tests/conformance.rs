@@ -1580,6 +1580,365 @@ trace!(
     }
 );
 
+trace!(customer_search_and_scoped_payment_methods, |t| {
+    let buyer = ok(t.api.form(
+        "/v1/customers",
+        &[
+            ("email", "buyer+ops@example.test"),
+            ("name", "O'Neil AND Co"),
+            ("metadata[team]", "billing"),
+        ],
+    ))
+    .await;
+    let other = ok(t.api.form(
+        "/v1/customers",
+        &[
+            ("email", "buyer+ops@example.test"),
+            ("name", "O'Neil AND Co"),
+            ("metadata[team]", "support"),
+        ],
+    ))
+    .await;
+    let search = |query: &str| {
+        t.api
+            .stripe("GET", "/v1/customers/search")
+            .query(&[("query", query)])
+    };
+    let matches = ok(search(r#"email:'BUYER+ops@example.test' AND name:'O\'Neil AND Co' AND metadata["team"]:'billing'"#)).await;
+    assert_eq!(matches["object"], "search_result");
+    assert_eq!(matches["has_more"], false);
+    assert_eq!(matches["data"], json!([buyer]));
+    let malformed = error(
+        search("email:'unclosed"),
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+    )
+    .await;
+    assert_eq!(malformed["param"], "query");
+
+    let attached = ok(t.api.form(
+        "/v1/payment_methods/pm_card_visa/attach",
+        &[("customer", id(&buyer))],
+    ))
+    .await;
+    ok(t.api.form(
+        "/v1/payment_methods/pm_card_visa/attach",
+        &[("customer", id(&other))],
+    ))
+    .await;
+    let methods = format!("/v1/customers/{}/payment_methods", id(&buyer));
+    assert_eq!(
+        list_ids(&ok(t.api.stripe("GET", &methods)).await, &methods),
+        [id(&attached)]
+    );
+    let cards = ok(t.api.stripe("GET", &format!("{methods}?type=card"))).await;
+    assert_eq!(cards["data"], json!([attached]));
+    assert_eq!(
+        ok(t.api.stripe("GET", &format!("{methods}?type=sepa_debit"))).await["data"],
+        json!([])
+    );
+    ok(t.api
+        .stripe("DELETE", &format!("/v1/customers/{}", id(&buyer))))
+    .await;
+    assert_eq!(
+        ok(search("metadata['team']:'billing'")).await["data"],
+        json!([])
+    );
+    error(
+        t.api.stripe("GET", &methods),
+        StatusCode::NOT_FOUND,
+        "invalid_request_error",
+    )
+    .await;
+});
+
+trace!(checkout_sessions_and_setup_intent_confirmation, |t| {
+    let buyer = customer(&t.api).await;
+    let product = product(&t.api, "Checkout product").await;
+    let one_time = price(&t.api, id(&product), false).await;
+    let recurring = price(&t.api, id(&product), true).await;
+    for (mode, price) in [
+        ("payment", Some(&one_time)),
+        ("subscription", Some(&recurring)),
+        ("setup", None),
+    ] {
+        let mut form = vec![
+            ("mode", mode),
+            ("customer", id(&buyer)),
+            (
+                "success_url",
+                "https://example.test/success?session_id={CHECKOUT_SESSION_ID}",
+            ),
+            ("cancel_url", "https://example.test/cancel"),
+        ];
+        if let Some(price) = price {
+            form.extend([
+                ("line_items[0][price]", id(price)),
+                ("line_items[0][quantity]", "3"),
+            ]);
+        }
+        let session = ok(t.api.form("/v1/checkout/sessions", &form)).await;
+        assert!(id(&session).starts_with("cs_test_"));
+        assert_eq!(session["object"], "checkout.session");
+        assert_eq!(session["status"], "open");
+        assert_eq!(session["mode"], mode);
+        assert_eq!(session["customer"], buyer["id"]);
+        assert_eq!(session["cancel_url"], "https://example.test/cancel");
+        assert_eq!(
+            session["url"],
+            format!("https://checkout.stripe.com/c/pay/{}", id(&session))
+        );
+        if let Some(price) = price {
+            assert_eq!(session["line_items"]["data"][0]["price"]["id"], price["id"]);
+            assert_eq!(session["amount_total"], 2700);
+        } else {
+            assert!(session["amount_total"].is_null());
+            assert_eq!(session["line_items"]["data"], json!([]));
+        }
+        let path = format!("/v1/checkout/sessions/{}?expand[]=line_items", id(&session));
+        assert_eq!(ok(t.api.stripe("GET", &path)).await, session);
+    }
+    assert_eq!(
+        ok(t.api.stripe("GET", "/v1/charges")).await["data"],
+        json!([])
+    );
+
+    let setup = ok(t.api.form(
+        "/v1/setup_intents",
+        &[("customer", id(&buyer)), ("usage", "off_session")],
+    ))
+    .await;
+    let path = format!("/v1/setup_intents/{}", id(&setup));
+    assert_eq!(setup["status"], "requires_payment_method");
+    assert_eq!(ok(t.api.stripe("GET", &path)).await, setup);
+    let confirm = format!("{path}/confirm");
+    error(
+        t.api
+            .form(&confirm, &[("payment_method", "pm_card_chargeDeclined")]),
+        StatusCode::PAYMENT_REQUIRED,
+        "card_error",
+    )
+    .await;
+    let failed = ok(t.api.stripe("GET", &path)).await;
+    assert_eq!(failed["status"], "requires_payment_method");
+    assert_eq!(failed["last_setup_error"]["code"], "card_declined");
+    let succeeded = ok(t.api.form(&confirm, &[("payment_method", "pm_card_visa")])).await;
+    assert_eq!(succeeded["status"], "succeeded");
+    let methods = format!("/v1/customers/{}/payment_methods", id(&buyer));
+    let methods = list_ids(&ok(t.api.stripe("GET", &methods)).await, &methods);
+    assert_eq!(methods, [succeeded["payment_method"].as_str().unwrap()]);
+    assert_eq!(ok(t.api.stripe("GET", &path)).await, succeeded);
+});
+
+trace!(refund_expansion_and_multi_currency_balance, |t| {
+    let pay = |currency, capture| {
+        t.api.form(
+            "/v1/payment_intents",
+            &[
+                ("amount", "1000"),
+                ("currency", currency),
+                ("payment_method", "pm_card_visa"),
+                ("capture_method", capture),
+                ("confirm", "true"),
+            ],
+        )
+    };
+    let usd = ok(pay("usd", "automatic")).await;
+    ok(pay("eur", "automatic")).await;
+    let authorization = ok(pay("usd", "manual")).await;
+    assert_eq!(authorization["status"], "requires_capture");
+    let refund = ok(t.api.form(
+        "/v1/refunds",
+        &[("payment_intent", id(&usd)), ("amount", "350")],
+    ))
+    .await;
+    let charge = usd["latest_charge"].as_str().unwrap();
+    let charge_path = format!("/v1/charges/{charge}");
+    assert!(
+        ok(t.api.stripe("GET", &charge_path))
+            .await
+            .get("refunds")
+            .is_none()
+    );
+    let expanded_charge = ok(t
+        .api
+        .stripe("GET", &format!("{charge_path}?expand[]=refunds")))
+    .await;
+    let expanded_intent = ok(t.api.stripe(
+        "GET",
+        &format!(
+            "/v1/payment_intents/{}?expand[]=refunds&expand[]=latest_charge.refunds",
+            id(&usd)
+        ),
+    ))
+    .await;
+    assert_eq!(expanded_charge["refunds"]["data"], json!([refund]));
+    assert_eq!(expanded_intent["refunds"]["data"], json!([refund]));
+    assert_eq!(expanded_intent["latest_charge"], expanded_charge);
+    let balance = ok(t.api.stripe("GET", "/v1/balance")).await;
+    assert_eq!(balance["object"], "balance");
+    assert_eq!(balance["pending"], json!([]));
+    assert_eq!(
+        balance["available"],
+        json!([
+            {"currency":"eur","amount":1000,"source_types":{"card":1000}},
+            {"currency":"usd","amount":650,"source_types":{"card":650}},
+        ])
+    );
+});
+
+trace!(renewal_decline_retry_and_period_end_cancellation, |t| {
+    use axum::{Router, http::HeaderMap, routing::post};
+    use tokio::{
+        net::TcpListener,
+        sync::mpsc,
+        time::{Duration, timeout},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/events", listener.local_addr().unwrap());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let app = Router::new().route(
+        "/events",
+        post(
+            move |headers: HeaderMap, axum::Json(event): axum::Json<Value>| async move {
+                tx.send((headers, event)).unwrap();
+            },
+        ),
+    );
+    let receiver = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    json_response(send(t.api.request("POST", "/_twin/webhooks").json(&json!({
+        "service":"stripe", "url":url, "events":["invoice.payment_failed", "customer.subscription.deleted"],
+        "secret":"whsec_dunning_test"
+    }))).await, StatusCode::CREATED).await;
+
+    let plan = product(&t.api, "Monthly plan").await;
+    let price = price(&t.api, id(&plan), true).await;
+    let buyer = customer(&t.api).await;
+    let buyer_path = format!("/v1/customers/{}", id(&buyer));
+    ok(t.api.form(
+        &buyer_path,
+        &[("invoice_settings[default_payment_method]", "pm_card_visa")],
+    ))
+    .await;
+    let create = || {
+        t.api.form(
+            "/v1/subscriptions",
+            &[("customer", id(&buyer)), ("items[0][price]", id(&price))],
+        )
+    };
+    let sub = ok(create()).await;
+    let scheduled = ok(create()).await;
+    let immediate = ok(create()).await;
+    let sub_path = format!("/v1/subscriptions/{}", id(&sub));
+    let scheduled_path = format!("/v1/subscriptions/{}", id(&scheduled));
+    let immediate_path = format!("/v1/subscriptions/{}", id(&immediate));
+    let canceled = ok(t.api.stripe("DELETE", &immediate_path)).await;
+    assert_eq!(canceled["status"], "canceled");
+    assert_eq!(canceled["canceled_at"], immediate["created"]);
+    assert_eq!(ok(t.api.stripe("DELETE", &immediate_path)).await, canceled);
+    let scheduled = ok(t
+        .api
+        .form(&scheduled_path, &[("cancel_at_period_end", "true")]))
+    .await;
+    assert_eq!(scheduled["status"], "active");
+    assert_eq!(scheduled["cancel_at"], scheduled["current_period_end"]);
+
+    let item_id = id(&sub["items"]["data"][0]);
+    let updated = ok(t.api.form(
+        &sub_path,
+        &[
+            ("items[0][id]", item_id),
+            ("items[0][quantity]", "2"),
+            ("metadata[owner]", "billing"),
+        ],
+    ))
+    .await;
+    assert_eq!(updated["items"]["data"][0]["id"], item_id);
+    assert_eq!(updated["items"]["data"][0]["quantity"], 2);
+    assert_eq!(updated["metadata"]["owner"], "billing");
+    let update_events = ok(t
+        .api
+        .stripe("GET", "/v1/events?type=customer.subscription.updated"))
+    .await;
+    assert_eq!(update_events["data"][0]["data"]["object"], updated);
+    ok(t.api.form(
+        &buyer_path,
+        &[(
+            "invoice_settings[default_payment_method]",
+            "pm_card_chargeDeclined",
+        )],
+    ))
+    .await;
+
+    ctrl(
+        &t.api,
+        "/_twin/clock/advance",
+        json!({"seconds":30*86_400-1}),
+    )
+    .await;
+    assert_eq!(
+        ok(t.api.stripe("GET", &scheduled_path)).await["status"],
+        "active"
+    );
+    ctrl(&t.api, "/_twin/clock/advance", json!({"seconds":1})).await;
+    let renewed = ok(t
+        .api
+        .stripe("GET", &format!("{sub_path}?expand[]=latest_invoice")))
+    .await;
+    let failed = &renewed["latest_invoice"];
+    assert_eq!(renewed["status"], "past_due");
+    assert_eq!(failed["status"], "open");
+    assert_eq!(failed["attempt_count"], 1);
+    assert_eq!(failed["amount_remaining"], 1800);
+    assert_eq!(failed["amount_paid"], 0);
+    let ended = ok(t.api.stripe("GET", &scheduled_path)).await;
+    assert_eq!(ended["status"], "canceled");
+    assert_eq!(ended["ended_at"], scheduled["current_period_end"]);
+    assert_eq!(ended["latest_invoice"], scheduled["latest_invoice"]);
+    assert_eq!(
+        ok(t.api.stripe("GET", "/v1/invoices")).await["data"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    let mut objects = Vec::new();
+    for _ in 0..3 {
+        let (headers, event) = timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            headers["stripe-signature"]
+                .to_str()
+                .unwrap()
+                .contains(",v1=")
+        );
+        assert_eq!(headers["x-twingym-event"].to_str().unwrap(), event["type"]);
+        assert_eq!(
+            ok(t.api.stripe("GET", &format!("/v1/events/{}", id(&event)))).await,
+            event
+        );
+        objects.push(event["data"]["object"].clone());
+    }
+    assert!(objects.contains(failed));
+    assert!(objects.contains(&ended));
+    assert!(objects.contains(&canceled));
+    receiver.abort();
+
+    let updated = ok(t
+        .api
+        .form(&sub_path, &[("default_payment_method", "pm_card_visa")]))
+    .await;
+    assert_eq!(updated["default_payment_method"], "pm_card_visa");
+    let paid = ok(t.api.form(&format!("/v1/invoices/{}/pay", id(failed)), &[])).await;
+    assert_eq!(paid["status"], "paid");
+    assert_eq!(paid["attempt_count"], 2);
+    assert_eq!(ok(t.api.stripe("GET", &sub_path)).await["status"], "active");
+});
+
 trace!(
     chaos_validates_templates_and_replays_committed_confirmation,
     |t| {

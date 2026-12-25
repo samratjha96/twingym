@@ -1,4 +1,6 @@
 mod api;
+mod conversations;
+mod files;
 mod fixture;
 mod messages;
 
@@ -15,6 +17,8 @@ const USERS: &str = "slack_users";
 const CHANNELS: &str = "slack_channels";
 const MESSAGES: &str = "slack_messages";
 const REACTIONS: &str = "slack_reactions";
+const FILES: &str = "slack_files";
+const VIEWS: &str = "slack_views";
 const CHAOS_OPERATIONS: &[&str] = &[
     "POST /api/chat.postMessage",
     "POST /api/conversations.create",
@@ -46,6 +50,8 @@ impl Twin for SlackTwin {
             (CHANNELS, "C", "Channels"),
             (MESSAGES, "M", "Messages"),
             (REACTIONS, "R", "Reactions"),
+            (FILES, "F", "Files"),
+            (VIEWS, "V", "Views"),
         ]
         .into_iter()
         .map(|(table, prefix, label)| ResourceSpec {
@@ -112,7 +118,8 @@ fn channel_data(id: &str, name: &str, private: bool, creator: &str, created: i64
         "id": id, "name": name, "name_normalized": name,
         "is_channel": true, "is_group": false, "is_private": private,
         "is_im": false, "is_mpim": false, "is_archived": false, "is_general": false,
-        "is_member": true, "creator": creator, "created": created, "num_members": 1,
+        "is_member": true, "creator": creator, "created": created,
+        "members": [creator], "num_members": 1,
         "context_team_id": TEAM_ID,
         "topic": {"value": "", "creator": "", "last_set": 0},
         "purpose": {"value": "", "creator": "", "last_set": 0}

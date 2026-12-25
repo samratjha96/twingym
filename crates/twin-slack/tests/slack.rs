@@ -193,6 +193,294 @@ async fn auth_and_parameter_formats_work_on_both_routes() {
 }
 
 #[tokio::test]
+async fn incident_actions_respect_identity_and_keep_private_feedback_out_of_history() {
+    let app = App::new();
+    let seed = app.seed().await;
+    let maya = app
+        .success("users.lookupByEmail", json!({"email": "Maya@twingym.test"}))
+        .await;
+    assert_eq!(maya["user"]["id"], "U_MAYA");
+    app.error(
+        "users.lookupByEmail",
+        json!({"email": "missing@twingym.test"}),
+        "users_not_found",
+    )
+    .await;
+    let ts = seed["incident_thread_ts"].as_str().unwrap();
+    let permalink = app
+        .success(
+            "chat.getPermalink",
+            json!({"channel": INCIDENTS, "message_ts": ts}),
+        )
+        .await;
+    assert_eq!(
+        permalink["permalink"],
+        format!(
+            "https://twingym.slack.com/archives/{INCIDENTS}/p{}",
+            ts.replace('.', "")
+        )
+    );
+
+    let feedback = app
+        .success(
+            "chat.postEphemeral",
+            json!({"channel": INCIDENTS, "user": "U_MAYA", "blocks": [{"type": "divider"}]}),
+        )
+        .await;
+    app.error(
+        "chat.getPermalink",
+        json!({"channel": INCIDENTS, "message_ts": feedback["message_ts"]}),
+        "message_not_found",
+    )
+    .await;
+    assert_eq!(app.world.list("slack_messages").unwrap().len(), 6);
+    app.error(
+        "chat.postEphemeral",
+        json!({"channel": INCIDENTS, "user": "U_UNKNOWN", "text": "not delivered"}),
+        "user_not_found",
+    )
+    .await;
+    app.error(
+        "chat.postEphemeral",
+        json!({"channel": "C_UNKNOWN", "user": "U_MAYA", "text": "not delivered"}),
+        "channel_not_found",
+    )
+    .await;
+
+    let request_as = |method: &str, user: &str, args: Value| {
+        let mut req = json_request(&format!("/slack/api/{method}"), args);
+        req.headers_mut().insert(
+            header::AUTHORIZATION,
+            format!("Bearer xoxp-{user}").parse().unwrap(),
+        );
+        req
+    };
+    let reaction = json!({"channel": INCIDENTS, "timestamp": ts, "name": "eyes"});
+    app.success("reactions.add", reaction.clone()).await;
+    app.error(
+        "reactions.remove",
+        json!({"channel": INCIDENTS, "timestamp": ts, "name": "check"}),
+        "no_reaction",
+    )
+    .await;
+    let (_, _, body) = app
+        .send(request_as("reactions.add", "maya", reaction.clone()))
+        .await;
+    assert_eq!(body["ok"], true, "{body}");
+    app.success("reactions.remove", reaction.clone()).await;
+    app.error("reactions.remove", reaction, "no_reaction").await;
+    let remaining = app
+        .success(
+            "reactions.get",
+            json!({"channel": INCIDENTS, "timestamp": ts}),
+        )
+        .await;
+    assert_eq!(
+        remaining["message"]["reactions"],
+        json!([{"name": "eyes", "users": ["U_MAYA"], "count": 1}])
+    );
+
+    let deletion = json!({"channel": INCIDENTS, "ts": ts});
+    let (_, _, denied) = app
+        .send(request_as("chat.delete", "eli", deletion.clone()))
+        .await;
+    assert_eq!(denied["error"], "cant_delete_message");
+    let (_, _, deleted) = app
+        .send(request_as("chat.delete", "U_MAYA", deletion.clone()))
+        .await;
+    assert_eq!(deleted, json!({"ok": true, "channel": INCIDENTS, "ts": ts}));
+    app.error("chat.delete", deletion, "message_not_found")
+        .await;
+    app.error(
+        "chat.getPermalink",
+        json!({"channel": INCIDENTS, "message_ts": ts}),
+        "message_not_found",
+    )
+    .await;
+    let history = app
+        .success("conversations.history", json!({"channel": INCIDENTS}))
+        .await;
+    assert_eq!(history["messages"].as_array().unwrap().len(), 1);
+    let replies = app
+        .success(
+            "conversations.replies",
+            json!({"channel": INCIDENTS, "ts": ts}),
+        )
+        .await;
+    assert_eq!(replies["messages"].as_array().unwrap().len(), 2);
+    assert!(app.world.list("slack_reactions").unwrap().is_empty());
+    assert!(
+        app.world
+            .check_invariants(&SlackTwin)
+            .unwrap()
+            .iter()
+            .all(|invariant| invariant.passed)
+    );
+    let reply_ts = &replies["messages"][0]["ts"];
+    app.success("chat.delete", json!({"channel": INCIDENTS, "ts": reply_ts}))
+        .await;
+}
+
+#[tokio::test]
+async fn channels_persist_members_descriptions_and_dm_history() {
+    let app = App::new();
+    app.seed().await;
+    let channel = app
+        .success("conversations.create", json!({"name": "followup"}))
+        .await;
+    let id = &channel["channel"]["id"];
+    app.error(
+        "conversations.invite",
+        json!({"channel": id, "users": "U_MAYA,U_UNKNOWN"}),
+        "user_not_found",
+    )
+    .await;
+    let invited = app
+        .success(
+            "conversations.invite",
+            json!({"channel": id, "users": "U_MAYA,U_ELI"}),
+        )
+        .await;
+    assert_eq!(invited["channel"]["num_members"], 3);
+    app.error(
+        "conversations.invite",
+        json!({"channel": id, "users": "U_MAYA"}),
+        "already_in_channel",
+    )
+    .await;
+    let topic = app
+        .success(
+            "conversations.setTopic",
+            json!({"channel": id, "topic": "Checkout follow-up"}),
+        )
+        .await;
+    assert_eq!(topic["channel"]["topic"]["creator"], BOT);
+    app.success(
+        "conversations.setPurpose",
+        json!({"channel": id, "purpose": "Track mitigations"}),
+    )
+    .await;
+    let info = app
+        .success("conversations.info", json!({"channel": id}))
+        .await;
+    assert_eq!(info["channel"]["topic"]["value"], "Checkout follow-up");
+    assert_eq!(info["channel"]["purpose"]["value"], "Track mitigations");
+    assert_eq!(info["channel"]["members"], json!([BOT, "U_ELI", "U_MAYA"]));
+
+    let dm = app
+        .success("conversations.open", json!({"users": "U_MAYA"}))
+        .await;
+    let dm_id = &dm["channel"]["id"];
+    assert!(dm_id.as_str().unwrap().starts_with('D'));
+    assert_eq!(dm["channel"]["is_im"], true);
+    let mut req = json_request("/slack/api/conversations.open", json!({"users": BOT}));
+    req.headers_mut()
+        .insert(header::AUTHORIZATION, "Bearer xoxp-maya".parse().unwrap());
+    let (_, _, reopened) = app.send(req).await;
+    assert_eq!(reopened["channel"]["id"], *dm_id);
+    assert_eq!(reopened["channel"]["user"], BOT);
+    let listed = app
+        .success("conversations.list", json!({"types": "im"}))
+        .await;
+    assert_eq!(listed["channels"][0]["id"], *dm_id);
+    let public = app
+        .success(
+            "conversations.list",
+            json!({"types": "public_channel,private_channel"}),
+        )
+        .await;
+    assert!(
+        public["channels"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|channel| channel["id"] != *dm_id)
+    );
+    let message = app
+        .success(
+            "chat.postMessage",
+            json!({"channel": dm_id, "text": "Please review the reconciliation"}),
+        )
+        .await;
+    let history = app
+        .success("conversations.history", json!({"channel": dm_id}))
+        .await;
+    assert_eq!(history["messages"], json!([message["message"]]));
+}
+
+#[tokio::test]
+async fn external_upload_handshake_and_modal_views_persist() {
+    let app = App::new();
+    app.seed().await;
+    let mut reserve = json_request(
+        "/slack/api/files.getUploadURLExternal",
+        json!({"filename": "notes.txt", "length": 5}),
+    );
+    reserve
+        .headers_mut()
+        .insert(header::HOST, "127.0.0.1:12345".parse().unwrap());
+    let (_, _, reserved) = app.send(reserve).await;
+    let file_id = &reserved["file_id"];
+    assert!(file_id.as_str().unwrap().starts_with('F'));
+    let upload_url = reserved["upload_url"].as_str().unwrap();
+    let path = upload_url
+        .strip_prefix("http://127.0.0.1:12345/slack/")
+        .unwrap();
+    let complete =
+        json!({"files": [{"id": file_id, "title": "Mitigations"}], "channel_id": INCIDENTS});
+    app.error(
+        "files.completeUploadExternal",
+        complete.clone(),
+        "file_not_found",
+    )
+    .await;
+    app.error("files.info", json!({"file": file_id}), "file_not_found")
+        .await;
+    for (bytes, expected) in [
+        ("short?", StatusCode::BAD_REQUEST),
+        ("notes", StatusCode::OK),
+    ] {
+        let upload = Request::post(format!("/slack/{path}"))
+            .body(Body::from(bytes))
+            .unwrap();
+        let receipt = app.router.clone().oneshot(upload).await.unwrap();
+        assert_eq!(receipt.status(), expected);
+        if expected == StatusCode::OK {
+            assert_eq!(to_bytes(receipt.into_body(), 100).await.unwrap(), "OK - 5");
+        }
+    }
+    let completed = app
+        .success("files.completeUploadExternal", complete.clone())
+        .await;
+    app.error("files.completeUploadExternal", complete, "already_complete")
+        .await;
+    let info = app.success("files.info", json!({"file": file_id})).await;
+    assert_eq!(info["file"], completed["files"][0]);
+    assert_eq!(info["file"]["title"], "Mitigations");
+    assert_eq!(info["file"]["channels"], json!([INCIDENTS]));
+    assert_eq!(app.world.list("slack_files").unwrap()[0]["completed"], true);
+
+    let modal = json!({"type": "modal", "title": {"type": "plain_text", "text": "Incident"}, "blocks": [{"type": "divider"}]});
+    let opened = app
+        .success(
+            "views.open",
+            json!({"trigger_id": "test.123", "view": modal.to_string()}),
+        )
+        .await;
+    assert!(opened["view"]["id"].as_str().unwrap().starts_with('V'));
+    assert_eq!(opened["view"]["title"], modal["title"]);
+    let views = app.world.list("slack_views").unwrap();
+    assert_eq!(views[0]["view"], opened["view"]);
+    assert_eq!(views[0]["trigger_id"], "test.123");
+    app.error(
+        "views.open",
+        json!({"trigger_id": "test.123", "view": {"type": "home"}}),
+        "invalid_view",
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn incident_fixture_exposes_people_channels_and_thread_timeline() {
     let app = App::new();
     let fixture = app.seed().await;

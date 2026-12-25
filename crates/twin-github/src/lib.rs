@@ -1,5 +1,6 @@
 mod branches;
 mod checks;
+mod contents;
 mod fixture;
 mod http_api;
 mod issues;
@@ -40,6 +41,8 @@ impl Twin for GitHubTwin {
             (PULLS, "ghp", "Pull requests"),
             (REVIEWS, "ghv", "Pull request reviews"),
             (CHECKS, "ghk", "Check runs"),
+            (REFS, "ghf", "Git references"),
+            (COMMITS, "ghg", "Git commits"),
         ]
         .into_iter()
         .map(|(table, prefix, label)| ResourceSpec {

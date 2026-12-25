@@ -778,12 +778,27 @@ fn validate_loopback_webhook_url(url: &str) -> Result<reqwest::Url, CoreError> {
         .host_str()
         .ok_or_else(|| CoreError::InvalidArgument("webhook url missing host".to_string()))?;
     let trimmed = host.trim_start_matches('[').trim_end_matches(']');
-    match trimmed.parse::<std::net::IpAddr>() {
-        Ok(ip) if ip.is_loopback() => Ok(parsed),
-        _ => Err(CoreError::InvalidArgument(
-            "webhook url must target a loopback IP (127.0.0.1 or ::1)".to_string(),
-        )),
+    if trimmed.eq_ignore_ascii_case("localhost") {
+        return Ok(parsed);
     }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>()
+        && ip.is_loopback()
+    {
+        return Ok(parsed);
+    }
+    if let Ok(allowed) = std::env::var("TWINGYM_ALLOW_WEBHOOK_HOSTS")
+        && allowed
+            .split(',')
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .any(|h| h.eq_ignore_ascii_case(trimmed))
+    {
+        return Ok(parsed);
+    }
+    Err(CoreError::InvalidArgument(
+        "webhook url must target localhost, a loopback IP (127.0.0.1 or ::1), or a host listed in TWINGYM_ALLOW_WEBHOOK_HOSTS"
+            .to_string(),
+    ))
 }
 
 fn build_webhook_headers(

@@ -1,5 +1,5 @@
 use crate::{
-    BOT_ID, BOT_USER, MESSAGES, REACTIONS, SERVICE, TEAM_ID,
+    BOT_ID, BOT_USER, MESSAGES, REACTIONS, SERVICE, TEAM_ID, USERS,
     api::{ApiError, Params, Result, find_channel},
 };
 use serde_json::{Value, json};
@@ -12,19 +12,13 @@ pub(crate) fn post(world: &World, params: &Params, caller: &str) -> Result<Value
     if channel["is_archived"] == true {
         return Err(ApiError::Slack("is_archived"));
     }
-    let text = params.optional_string("text")?;
-    let blocks = blocks(params)?;
-    if text.unwrap_or_default().trim().is_empty() && blocks.as_ref().is_none_or(Vec::is_empty) {
-        return Err(ApiError::Slack("no_text"));
-    }
+    let (text, blocks) = content(params)?;
     let messages = world.list(MESSAGES)?;
     let thread_ts = params
         .optional_string("thread_ts")?
         .filter(|ts| !ts.is_empty());
     if let Some(parent_ts) = thread_ts
-        && !messages
-            .iter()
-            .any(|m| m["channel"] == channel_id && m["ts"] == parent_ts && !is_reply(m))
+        && !has_thread(&messages, channel_id, parent_ts)
     {
         return Err(ApiError::Slack("thread_not_found"));
     }
@@ -95,7 +89,7 @@ pub(crate) fn history(world: &World, params: &Params, thread: bool) -> Result<Va
     let all = channel_messages(world, channel_id)?;
     let parent = if thread {
         let ts = params.required("ts")?;
-        if !all.iter().any(|m| m["ts"] == ts && !is_reply(m)) {
+        if !has_thread(&all, channel_id, ts) {
             return Err(ApiError::Slack("thread_not_found"));
         }
         Some(ts)
@@ -114,6 +108,7 @@ pub(crate) fn history(world: &World, params: &Params, thread: bool) -> Result<Va
             };
             let ts = message_time(message);
             in_thread
+                && message["deleted"] != true
                 && oldest.is_none_or(|start| ts > start || inclusive && ts == start)
                 && latest.is_none_or(|end| ts < end || inclusive && ts == end)
         })
@@ -135,19 +130,67 @@ pub(crate) fn history(world: &World, params: &Params, thread: bool) -> Result<Va
     }))
 }
 
-pub(crate) fn add_reaction(world: &World, params: &Params) -> Result<Value> {
+pub(crate) fn delete(world: &World, params: &Params, caller: &str) -> Result<Value> {
+    let channel = find_channel(world, params.required("channel")?)?;
+    let channel_id = channel["id"].as_str().unwrap();
+    let ts = params.required("ts")?;
+    let messages = channel_messages(world, channel_id)?;
+    let record = &messages[locate(&messages, ts)?];
+    if record["user"] != caller && caller != BOT_USER {
+        return Err(ApiError::Slack("cant_delete_message"));
+    }
+    let id = record["id"].as_str().unwrap();
+    // Keep the timestamp reserved and any surviving replies addressable.
+    world.put(MESSAGES, id, &json!({
+        "id": id, "channel": channel_id, "ts": ts, "thread_ts": record["thread_ts"], "deleted": true
+    }))?;
+    for reaction in channel_reactions(world, channel_id)? {
+        if reaction["timestamp"] == ts {
+            world.delete(REACTIONS, reaction["id"].as_str().unwrap())?;
+        }
+    }
+    Ok(json!({"ok": true, "channel": channel_id, "ts": ts}))
+}
+
+pub(crate) fn permalink(world: &World, params: &Params) -> Result<Value> {
+    let channel = find_channel(world, params.required("channel")?)?;
+    let channel_id = channel["id"].as_str().unwrap();
+    let ts = params.required("message_ts")?;
+    locate(&channel_messages(world, channel_id)?, ts)?;
+    let permalink = format!(
+        "https://twingym.slack.com/archives/{channel_id}/p{}",
+        ts.replace('.', "")
+    );
+    Ok(json!({"ok": true, "channel": channel_id, "permalink": permalink}))
+}
+
+pub(crate) fn post_ephemeral(world: &World, params: &Params) -> Result<Value> {
+    let channel = find_channel(world, params.required("channel")?)?;
+    if channel["is_archived"] == true {
+        return Err(ApiError::Slack("is_archived"));
+    }
+    let user = params.required("user")?;
+    if user != BOT_USER && world.get(USERS, user)?.is_none() {
+        return Err(ApiError::Slack("user_not_found"));
+    }
+    content(params)?;
+    // Persisted message timestamps use multiples of 100 microseconds.
+    let micros = i128::from(world.next_seq()) * 100 + 1;
+    let seconds = i128::from(world.now()) + micros / 1_000_000;
+    let ts = format!("{seconds}.{:06}", micros % 1_000_000);
+    Ok(json!({"ok": true, "message_ts": ts}))
+}
+
+pub(crate) fn add_reaction(world: &World, params: &Params, caller: &str) -> Result<Value> {
     let channel = find_channel(world, params.required("channel")?)?;
     let channel_id = channel["id"].as_str().unwrap();
     let ts = params.required("timestamp")?;
-    let name = params
-        .string("name")
-        .filter(|name| !name.is_empty())
-        .ok_or(ApiError::Slack("invalid_name"))?;
+    let name = reaction_name(params)?;
     locate(&channel_messages(world, channel_id)?, ts)?;
     if channel_reactions(world, channel_id)?
         .iter()
         .any(|reaction| {
-            reaction["timestamp"] == ts && reaction["name"] == name && reaction["user"] == BOT_USER
+            reaction["timestamp"] == ts && reaction["name"] == name && reaction["user"] == caller
         })
     {
         return Err(ApiError::Slack("already_reacted"));
@@ -157,10 +200,33 @@ pub(crate) fn add_reaction(world: &World, params: &Params) -> Result<Value> {
         REACTIONS,
         &id,
         &json!({
-            "id": id, "channel": channel_id, "timestamp": ts, "name": name, "user": BOT_USER
+            "id": id, "channel": channel_id, "timestamp": ts, "name": name, "user": caller
         }),
     )?;
     Ok(json!({"ok": true}))
+}
+
+pub(crate) fn remove_reaction(world: &World, params: &Params, caller: &str) -> Result<Value> {
+    let channel = find_channel(world, params.required("channel")?)?;
+    let channel_id = channel["id"].as_str().unwrap();
+    let ts = params.required("timestamp")?;
+    let name = reaction_name(params)?;
+    locate(&channel_messages(world, channel_id)?, ts)?;
+    let reaction = channel_reactions(world, channel_id)?
+        .into_iter()
+        .find(|reaction| {
+            reaction["timestamp"] == ts && reaction["name"] == name && reaction["user"] == caller
+        })
+        .ok_or(ApiError::Slack("no_reaction"))?;
+    world.delete(REACTIONS, reaction["id"].as_str().unwrap())?;
+    Ok(json!({"ok": true}))
+}
+
+fn reaction_name(params: &Params) -> Result<&str> {
+    params
+        .string("name")
+        .filter(|name| !name.is_empty())
+        .ok_or(ApiError::Slack("invalid_name"))
 }
 
 pub(crate) fn get_reactions(world: &World, params: &Params) -> Result<Value> {
@@ -222,10 +288,22 @@ fn is_reply(message: &Value) -> bool {
     !message["thread_ts"].is_null() && message["thread_ts"] != message["ts"]
 }
 
+fn has_thread(messages: &[Value], channel: &str, ts: &str) -> bool {
+    messages.iter().any(|message| {
+        message["channel"] == channel
+            && message["deleted"] != true
+            && if is_reply(message) {
+                message["thread_ts"] == ts
+            } else {
+                message["ts"] == ts
+            }
+    })
+}
+
 fn locate(messages: &[Value], ts: &str) -> Result<usize> {
     messages
         .iter()
-        .position(|message| message["ts"] == ts)
+        .position(|message| message["ts"] == ts && message["deleted"] != true)
         .ok_or(ApiError::Slack("message_not_found"))
 }
 
@@ -251,10 +329,9 @@ fn render(record: &Value, messages: &[Value], reactions: &[Value]) -> Value {
         let mut count = 0;
         let mut users = Vec::new();
         let mut latest = None;
-        for reply in messages
-            .iter()
-            .filter(|other| is_reply(other) && other["thread_ts"] == record["ts"])
-        {
+        for reply in messages.iter().filter(|other| {
+            other["deleted"] != true && is_reply(other) && other["thread_ts"] == record["ts"]
+        }) {
             count += 1;
             if !users.contains(&&reply["user"]) {
                 users.push(&reply["user"]);
@@ -294,16 +371,20 @@ fn render(record: &Value, messages: &[Value], reactions: &[Value]) -> Value {
     message
 }
 
+fn content(params: &Params) -> Result<(Option<&str>, Option<Vec<Value>>)> {
+    let text = params.optional_string("text")?;
+    let blocks = blocks(params)?;
+    if text.unwrap_or_default().trim().is_empty() && blocks.as_ref().is_none_or(Vec::is_empty) {
+        return Err(ApiError::Slack("no_text"));
+    }
+    Ok((text, blocks))
+}
+
 fn blocks(params: &Params) -> Result<Option<Vec<Value>>> {
-    let Some(value) = params.get("blocks") else {
+    if params.get("blocks").is_none() {
         return Ok(None);
-    };
-    let value = if let Some(encoded) = value.as_str() {
-        serde_json::from_str(encoded).map_err(|_| ApiError::Slack("invalid_blocks"))?
-    } else {
-        value.clone()
-    };
-    match value {
+    }
+    match params.json("blocks", "invalid_blocks")? {
         Value::Array(items) if items.iter().all(|block| block["type"].as_str().is_some()) => {
             Ok(Some(items))
         }

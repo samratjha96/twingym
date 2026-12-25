@@ -104,8 +104,9 @@ pub(crate) fn subscribe(ctx: &mut Context<'_>, params: &Value) -> Result {
     }
     let collection = text(params, "collection_method")?.unwrap_or("charge_automatically");
     let due = due_days(params, collection)?;
-    let method = text(params, "default_payment_method")?
-        .or_else(|| customer["invoice_settings"]["default_payment_method"].as_str());
+    let default_method = text(params, "default_payment_method")?;
+    let method =
+        default_method.or_else(|| customer["invoice_settings"]["default_payment_method"].as_str());
     let trial_days = integer(params, "trial_period_days")?;
     if trial_days.is_some_and(|days| !(1..=730).contains(&days)) {
         return Err(Error::invalid_value("trial_period_days"));
@@ -137,18 +138,7 @@ pub(crate) fn subscribe(ctx: &mut Context<'_>, params: &Value) -> Result {
         "incomplete"
     };
     let mut sub = subscription_object(ctx.world, &customer["id"], currency, status);
-    let interval = &items[0].0["recurring"];
-    let days: i64 = match interval["interval"].as_str() {
-        Some("day") => 1,
-        Some("week") => 7,
-        Some("year") => 365,
-        _ => 30,
-    };
-    sub["current_period_end"] = json!(
-        ctx.world
-            .now()
-            .saturating_add(days * 86_400 * interval["interval_count"].as_i64().unwrap_or(1))
-    );
+    sub["current_period_end"] = json!(ctx.world.now().saturating_add(period(&items[0].0)));
     if let Some(days) = trial_days {
         let now = ctx.world.now();
         let trial_end = now.saturating_add(days * DAY);
@@ -166,7 +156,7 @@ pub(crate) fn subscribe(ctx: &mut Context<'_>, params: &Value) -> Result {
     );
     fields(
         &mut sub,
-        json!({"collection_method":collection,"days_until_due":due,"default_payment_method":method,
+        json!({"collection_method":collection,"days_until_due":due,"default_payment_method":default_method,
         "description":text(params,"description")?,"metadata":metadata(params,&json!({}))?}),
     );
     if trial_days.is_some() {
@@ -193,9 +183,154 @@ pub(crate) fn subscribe(ctx: &mut Context<'_>, params: &Value) -> Result {
     Ok(sub)
 }
 
+pub(crate) fn update_subscription(ctx: &mut Context<'_>, id: &str, params: &Value) -> Result {
+    let mut sub = ctx.get(Resource::Subscription, id, "id")?;
+    if sub["status"] == "canceled" {
+        return Err(Error::invalid(
+            "subscription_canceled",
+            "subscription",
+            "A canceled subscription cannot be updated.",
+        ));
+    }
+    sub["metadata"] = metadata(params, &sub["metadata"])?;
+    if let Some(cancel) = flag(params, "cancel_at_period_end")? {
+        sub["cancel_at_period_end"] = json!(cancel);
+        sub["cancel_at"] = if cancel {
+            sub["current_period_end"].clone()
+        } else {
+            Value::Null
+        };
+    }
+    let method = text(params, "default_payment_method")?;
+    if let Some(method) = method {
+        sub["default_payment_method"] = if method.is_empty() {
+            Value::Null
+        } else {
+            payment_methods::for_customer(ctx, method, "default_payment_method", &sub["customer"])?;
+            json!(method)
+        };
+    }
+    if let Some(updates) = params.get("items") {
+        update_items(ctx, &mut sub, updates)?;
+    }
+    ctx.save(Resource::Subscription, &sub)?;
+    ctx.event("customer.subscription.updated", &sub)?;
+    Ok(sub)
+}
+
+fn update_items(ctx: &Context<'_>, sub: &mut Value, updates: &Value) -> Result<()> {
+    let updates = updates
+        .as_array()
+        .ok_or_else(|| Error::invalid_value("items"))?;
+    if updates.is_empty() || updates.len() > 20 {
+        return Err(Error::invalid_value("items"));
+    }
+    let mut items = sub["items"]["data"].as_array().cloned().unwrap_or_default();
+    for (i, update) in updates.iter().enumerate() {
+        let id_param = format!("items[{i}][id]");
+        let index = text(update, "id")?
+            .map(|id| {
+                items
+                    .iter()
+                    .position(|item| item["id"] == id)
+                    .ok_or_else(|| Error::not_found("subscription_item", id, Some(&id_param)))
+            })
+            .transpose()?;
+        if flag(update, "deleted")? == Some(true) {
+            items.remove(index.ok_or_else(|| Error::missing(&id_param))?);
+            continue;
+        }
+        let price_param = format!("items[{i}][price]");
+        let price = text(update, "price")?
+            .map(|id| {
+                let price = ctx.get(Resource::Price, id, &price_param)?;
+                if price["type"] != "recurring" || price["active"] != true {
+                    return Err(Error::invalid_value(&price_param));
+                }
+                Ok(price)
+            })
+            .transpose()?;
+        let quantity = integer(update, "quantity")?;
+        if quantity.is_some_and(|quantity| !(1..=999_999).contains(&quantity)) {
+            return Err(Error::invalid_value(&format!("items[{i}][quantity]")));
+        }
+        if let Some(index) = index {
+            let item = &mut items[index];
+            if let Some(price) = price {
+                if price["id"] != item["price"]["id"] {
+                    item["quantity"] = json!(1);
+                }
+                item["price"] = price;
+            }
+            if let Some(quantity) = quantity {
+                item["quantity"] = json!(quantity);
+            }
+        } else {
+            let price = price.ok_or_else(|| Error::missing(&price_param))?;
+            items.push(subscription_item(
+                ctx.world,
+                sub,
+                &price,
+                quantity.unwrap_or(1),
+            ));
+        }
+    }
+    let first = items.first().ok_or_else(|| Error::invalid_value("items"))?;
+    let first_price = &first["price"];
+    if items.len() > 20
+        || items.iter().any(|item| {
+            let price = &item["price"];
+            price["currency"] != sub["currency"]
+                || price["recurring"]["interval"] != first_price["recurring"]["interval"]
+                || price["recurring"]["interval_count"]
+                    != first_price["recurring"]["interval_count"]
+        })
+        || items.iter().map(item_amount).sum::<i64>() > 99_999_999
+    {
+        return Err(Error::invalid_value("items"));
+    }
+    sub["items"]["data"] = json!(items);
+    Ok(())
+}
+
+fn item_amount(item: &Value) -> i64 {
+    item["price"]["unit_amount"]
+        .as_i64()
+        .unwrap_or_default()
+        .saturating_mul(item["quantity"].as_i64().unwrap_or(1))
+}
+
+fn period(price: &Value) -> i64 {
+    let interval = &price["recurring"];
+    let days = match interval["interval"].as_str() {
+        Some("day") => 1,
+        Some("week") => 7,
+        Some("year") => 365,
+        _ => 30,
+    };
+    (days * DAY).saturating_mul(interval["interval_count"].as_i64().unwrap_or(1))
+}
+
 pub(crate) fn advance_clock(world: &World, new_time: i64) -> std::result::Result<(), CoreError> {
     let mut events = Vec::new();
     for mut sub in world.list(Resource::Subscription.table())? {
+        if sub["status"] != "canceled"
+            && sub["cancel_at_period_end"] == true
+            && let Some(end) = sub["current_period_end"]
+                .as_i64()
+                .filter(|end| *end <= new_time)
+        {
+            mark_canceled(&mut sub, end);
+            Resource::Subscription.put(world, &sub)?;
+            events.push(record_event(
+                world,
+                "customer.subscription.deleted",
+                &sub,
+                None,
+                None,
+            )?);
+            continue;
+        }
         let trialing = sub["status"] == "trialing";
         let due = if trialing {
             "trial_end"
@@ -216,15 +351,13 @@ pub(crate) fn advance_clock(world: &World, new_time: i64) -> std::result::Result
         if customer["deleted"] == true {
             continue;
         }
-        let end = start.saturating_add(RENEWAL_PERIOD);
+        let end = start.saturating_add(period(&sub["items"]["data"][0]["price"]));
         let mut amount = 0_i64;
         if let Some(items) = sub["items"]["data"].as_array_mut() {
             for item in items {
                 item["current_period_start"] = json!(start);
                 item["current_period_end"] = json!(end);
-                let unit_amount = item["price"]["unit_amount"].as_i64().unwrap_or_default();
-                let quantity = item["quantity"].as_i64().unwrap_or(1);
-                amount = amount.saturating_add(unit_amount.saturating_mul(quantity));
+                amount = amount.saturating_add(item_amount(item));
             }
         }
         let mut invoice = invoice_object(
@@ -239,22 +372,49 @@ pub(crate) fn advance_clock(world: &World, new_time: i64) -> std::result::Result
             "{}-0001",
             invoice["id"].as_str().unwrap().trim_start_matches("in_")
         );
+        let method = sub["default_payment_method"]
+            .as_str()
+            .or_else(|| customer["invoice_settings"]["default_payment_method"].as_str());
+        let declined = if invoice["collection_method"] == "charge_automatically"
+            && amount > 0
+            && let Some(method) = method
+        {
+            method == "pm_card_chargeDeclined"
+                || world
+                    .get(Resource::PaymentMethod.table(), method)?
+                    .is_some_and(|method| payment_methods::will_decline(&method))
+        } else {
+            false
+        };
         fields(
             &mut invoice,
-            json!({"amount_due":amount,"amount_paid":amount,"subtotal":amount,"total":amount,
+            json!({"amount_due":amount,"amount_paid":if declined { 0 } else { amount },
+            "amount_remaining":if declined { amount } else { 0 },"subtotal":amount,"total":amount,
             "subscription":sub["id"],"default_payment_method":sub["default_payment_method"],
-            "billing_reason":"subscription_cycle","number":number,"paid":true,"status":"paid",
-            "period_start":start,"period_end":end,
-            "status_transitions":{"finalized_at":world.now(),"paid_at":world.now(),"marked_uncollectible_at":null,"voided_at":null}}),
+            "billing_reason":"subscription_cycle","number":number,"paid":!declined,"status":if declined { "open" } else { "paid" },
+            "period_start":start,"period_end":end,"status_transitions":{"finalized_at":world.now(),
+            "paid_at":(!declined).then(|| world.now()),"marked_uncollectible_at":null,"voided_at":null}}),
         );
+        if declined {
+            record_attempt(&mut invoice);
+            let mut intent =
+                payments::intent_object(world, amount, invoice["currency"].as_str().unwrap());
+            fields(
+                &mut intent,
+                json!({"customer":customer["id"],"invoice":invoice["id"],
+                "last_payment_error":Error::decline("payment_method").body()["error"]}),
+            );
+            invoice["payment_intent"] = intent["id"].clone();
+            Resource::PaymentIntent.put(world, &intent)?;
+        }
         fields(
             &mut sub,
             json!({"current_period_start":start,"current_period_end":end,
-            "status":"active","latest_invoice":invoice["id"]}),
+            "status":if declined { "past_due" } else { "active" },"latest_invoice":invoice["id"]}),
         );
         Resource::Invoice.put(world, &invoice)?;
         Resource::Subscription.put(world, &sub)?;
-        if trialing {
+        if trialing || declined {
             events.push(record_event(
                 world,
                 "customer.subscription.updated",
@@ -263,7 +423,12 @@ pub(crate) fn advance_clock(world: &World, new_time: i64) -> std::result::Result
                 None,
             )?);
         }
-        events.push(record_event(world, "invoice.paid", &invoice, None, None)?);
+        let event = if declined {
+            "invoice.payment_failed"
+        } else {
+            "invoice.paid"
+        };
+        events.push(record_event(world, event, &invoice, None, None)?);
     }
     if !events.is_empty() {
         webhook::Delivery::from_env().enqueue(world, events);
@@ -280,12 +445,16 @@ pub(crate) fn cancel_subscription(ctx: &mut Context<'_>, id: &str) -> Result {
 }
 
 pub(crate) fn end_subscription(ctx: &mut Context<'_>, sub: &mut Value) -> Result<()> {
-    fields(
-        sub,
-        json!({"status":"canceled","canceled_at":ctx.world.now(),"ended_at":ctx.world.now(),"cancel_at_period_end":false}),
-    );
+    mark_canceled(sub, ctx.world.now());
     ctx.save(Resource::Subscription, sub)?;
     ctx.event("customer.subscription.deleted", sub)
+}
+
+fn mark_canceled(sub: &mut Value, timestamp: i64) {
+    fields(
+        sub,
+        json!({"status":"canceled","canceled_at":timestamp,"ended_at":timestamp,"cancel_at":null,"cancel_at_period_end":false}),
+    );
 }
 
 fn invoice_object(world: &World, customer: &Value, currency: &str, collection: &str) -> Value {
@@ -411,8 +580,20 @@ pub(crate) fn pay_invoice(ctx: &mut Context<'_>, id: &str, params: &Value) -> Re
         mark_paid(ctx, &mut obj, amount, false)?;
         return Ok(obj);
     }
+    let subscription = if obj["billing_reason"] == "subscription_cycle" {
+        Some(ctx.get(
+            Resource::Subscription,
+            required(&obj, "subscription")?,
+            "subscription",
+        )?)
+    } else {
+        None
+    };
     let method = explicit
-        .or_else(|| obj["default_payment_method"].as_str())
+        .or_else(|| {
+            let source = subscription.as_ref().unwrap_or(&obj);
+            source["default_payment_method"].as_str()
+        })
         .or_else(|| customer["invoice_settings"]["default_payment_method"].as_str());
     pay_with_method(ctx, &obj, method)?;
     ctx.get(Resource::Invoice, id, "id")
@@ -491,7 +672,9 @@ fn mark_paid(ctx: &mut Context<'_>, obj: &mut Value, amount: i64, attempted: boo
     ctx.event("invoice.paid", obj)?;
     if let Some(id) = obj["subscription"].as_str() {
         let mut sub = ctx.get(Resource::Subscription, id, "subscription")?;
-        if sub["status"] == "incomplete" {
+        if matches!(sub["status"].as_str(), Some("incomplete" | "past_due"))
+            && sub["latest_invoice"] == obj["id"]
+        {
             sub["status"] = json!("active");
             ctx.save(Resource::Subscription, &sub)?;
             ctx.event("customer.subscription.updated", &sub)?;

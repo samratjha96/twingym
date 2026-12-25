@@ -1,4 +1,5 @@
 mod billing;
+mod checkout;
 mod disputes;
 mod payment_methods;
 mod payments;
@@ -25,12 +26,14 @@ enum Resource {
     PaymentMethod,
     Subscription,
     Invoice,
+    CheckoutSession,
+    SetupIntent,
     Event,
     WebhookEndpoint,
 }
 
 impl Resource {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Customer,
         Self::Product,
         Self::Price,
@@ -41,6 +44,8 @@ impl Resource {
         Self::PaymentMethod,
         Self::Subscription,
         Self::Invoice,
+        Self::CheckoutSession,
+        Self::SetupIntent,
         Self::Event,
         Self::WebhookEndpoint,
     ];
@@ -72,6 +77,18 @@ impl Resource {
                 "stripe_subscriptions",
             ),
             Self::Invoice => ("invoices", "invoice", "in", "stripe_invoices"),
+            Self::CheckoutSession => (
+                "checkout/sessions",
+                "checkout.session",
+                "cs_test",
+                "stripe_checkout_sessions",
+            ),
+            Self::SetupIntent => (
+                "setup_intents",
+                "setup_intent",
+                "seti",
+                "stripe_setup_intents",
+            ),
             Self::Event => ("events", "event", "evt", "stripe_events"),
             Self::WebhookEndpoint => (
                 "webhook_endpoints",

@@ -1,5 +1,5 @@
 use crate::{
-    checks,
+    checks, contents,
     http_api::Result,
     issues,
     model::{Repo, create_repo},
@@ -19,6 +19,22 @@ fn seed(world: &World) -> Result<Value> {
         &json!({"name": "twingym-demo", "description": "A repository for issue and pull request triage"}),
     )?;
     let repo = Repo::get(world, "octocat", "twingym-demo")?;
+    contents::seed_files(
+        world,
+        &repo,
+        "main",
+        "main",
+        &[
+            (
+                "README.md",
+                "# Acme Billing CLI\n\nRun `python -m src.billing` to preview an invoice.\n",
+            ),
+            (
+                "src/billing.py",
+                "def invoice_total(unit_price_cents: int, quantity: int) -> int:\n    return unit_price_cents * quantity\n",
+            ),
+        ],
+    )?;
     for (name, color, description) in [
         ("bug", "d73a4a", "Something is not working"),
         ("enhancement", "a2eeef", "New feature or request"),
@@ -124,6 +140,18 @@ fn seed(world: &World) -> Result<Value> {
             "failure",
         ),
     ] {
+        let (path, text) = if head == "fix/config-directory" {
+            (
+                "src/config.py",
+                "from pathlib import Path\n\ndef ensure_config(path: Path) -> None:\n    path.mkdir(parents=True, exist_ok=True)\n",
+            )
+        } else {
+            (
+                "src/status.py",
+                "import json\n\ndef render_status(state: str) -> str:\n    return json.dumps({'state': state})\n",
+            )
+        };
+        contents::seed_files(world, &repo, head, "main", &[(path, text)])?;
         let pull = pulls::create_record(
             world,
             &repo,

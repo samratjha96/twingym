@@ -132,7 +132,7 @@ pub(crate) fn for_customer(ctx: &Context<'_>, id: &str, param: &str, customer: &
 }
 
 pub(crate) fn will_decline(obj: &Value) -> bool {
-    obj["declines"] == true
+    obj["declines"] == true || obj["card"]["last4"] == "0002"
 }
 
 pub(crate) fn attach(ctx: &mut Context<'_>, id: &str, params: &Value) -> Result {

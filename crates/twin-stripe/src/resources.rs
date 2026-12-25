@@ -35,6 +35,8 @@ pub(crate) fn list(ctx: &Context<'_>, resource: Resource, params: &Value) -> Res
             text(params, "status")?,
         ),
         Resource::PaymentMethod => (&["customer", "type"][..], None, None),
+        Resource::CheckoutSession => (&["customer"][..], None, text(params, "status")?),
+        Resource::SetupIntent => (&["customer", "payment_method"][..], None, None),
         Resource::Event => (&["type"][..], None, None),
         Resource::WebhookEndpoint => (&[][..], None, None),
     };
@@ -101,6 +103,101 @@ pub(crate) fn list(ctx: &Context<'_>, resource: Resource, params: &Value) -> Res
 
 pub(crate) fn list_object(url: &str, data: Vec<Value>, has_more: bool) -> Value {
     json!({"object":"list", "data":data, "has_more":has_more, "url":url})
+}
+
+pub(crate) fn customer_payment_methods(ctx: &Context<'_>, id: &str, params: &Value) -> Result {
+    ctx.get(Resource::Customer, id, "customer")?;
+    let mut params = params.clone();
+    params["customer"] = json!(id);
+    let mut methods = list(ctx, Resource::PaymentMethod, &params)?;
+    methods["url"] = json!(format!("/v1/customers/{id}/payment_methods"));
+    Ok(methods)
+}
+
+pub(crate) fn search_customers(ctx: &Context<'_>, params: &Value) -> Result {
+    let clauses =
+        search_clauses(required(params, "query")?).ok_or_else(|| Error::invalid_value("query"))?;
+    let data: Vec<_> = ctx
+        .world
+        .list(Resource::Customer.table())?
+        .into_iter()
+        .rev()
+        .filter(|customer| {
+            customer["deleted"] != true && clauses.iter().all(|clause| clause.matches(customer))
+        })
+        .collect();
+    Ok(
+        json!({"object":"search_result","url":"/v1/customers/search","data":data,"has_more":false,"next_page":null}),
+    )
+}
+
+struct SearchClause<'a> {
+    field: &'a str,
+    key: Option<String>,
+    value: String,
+}
+
+impl SearchClause<'_> {
+    fn matches(&self, customer: &Value) -> bool {
+        match &self.key {
+            Some(key) => customer[self.field][key] == self.value,
+            None => customer[self.field]
+                .as_str()
+                .is_some_and(|text| text.to_lowercase() == self.value.to_lowercase()),
+        }
+    }
+}
+
+fn search_clauses(mut query: &str) -> Option<Vec<SearchClause<'_>>> {
+    let mut clauses = Vec::new();
+    loop {
+        query = query.trim_start();
+        let field_len = query.find(|ch: char| !ch.is_ascii_alphabetic())?;
+        let (field, rest) = query.split_at(field_len);
+        query = rest.trim_start();
+        let key = match field {
+            "email" | "name" => None,
+            "metadata" => {
+                query = query.strip_prefix('[')?.trim_start();
+                let key = search_literal(&mut query)?;
+                query = query.trim_start().strip_prefix(']')?.trim_start();
+                Some(key)
+            }
+            _ => return None,
+        };
+        query = query.strip_prefix(':')?.trim_start();
+        let value = search_literal(&mut query)?;
+        clauses.push(SearchClause { field, key, value });
+        if query.trim().is_empty() {
+            return Some(clauses);
+        }
+        if !query.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let rest = query.trim_start();
+        let (operator, tail) = rest.split_at_checked(3)?;
+        if !operator.eq_ignore_ascii_case("AND") || !tail.starts_with(char::is_whitespace) {
+            return None;
+        }
+        query = tail;
+    }
+}
+
+fn search_literal(query: &mut &str) -> Option<String> {
+    let mut chars = query.chars();
+    let quote = chars.next().filter(|ch| matches!(ch, '\'' | '"'))?;
+    let mut text = String::new();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => text.push(chars.next()?),
+            ch if ch == quote => {
+                *query = chars.as_str();
+                return Some(text);
+            }
+            ch => text.push(ch),
+        }
+    }
+    None
 }
 
 fn customer_object(world: &World) -> Value {

@@ -1,4 +1,4 @@
-use crate::{Resource, billing, disputes, payment_methods, payments, resources, webhook};
+use crate::{Resource, billing, checkout, disputes, payment_methods, payments, resources, webhook};
 use axum::{
     Json, body, extract,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -22,6 +22,10 @@ pub(crate) const CHAOS_OPERATIONS: &[&str] = &[
     "POST /v1/payment_intents/{id}/cancel",
     "POST /v1/refunds",
     "POST /v1/subscriptions",
+    "POST /v1/subscriptions/{id}",
+    "POST /v1/checkout/sessions",
+    "POST /v1/setup_intents",
+    "POST /v1/setup_intents/{id}/confirm",
     "POST /v1/invoices",
     "POST /v1/invoices/{id}/finalize",
     "POST /v1/invoices/{id}/pay",
@@ -415,11 +419,17 @@ fn dispatch(
     query: &Value,
     body: &Value,
 ) -> Result {
-    let mut parts = path
-        .strip_prefix("/v1/")
-        .ok_or_else(Error::route)?
-        .split('/');
-    let collection = parts.next().unwrap_or_default();
+    let path = path.strip_prefix("/v1/").ok_or_else(Error::route)?;
+    if method == Method::GET && path == "balance" {
+        return payments::balance(ctx.world);
+    }
+    let mut parts = path.split('/');
+    let first = parts.next().unwrap_or_default();
+    let collection = if first == "checkout" && parts.next() == Some("sessions") {
+        "checkout/sessions"
+    } else {
+        first
+    };
     let resource = Resource::ALL
         .into_iter()
         .find(|r| r.spec().0 == collection)
@@ -430,6 +440,12 @@ fn dispatch(
         return Err(Error::route());
     }
     match (method, resource, id, action) {
+        (&Method::GET, Resource::Customer, Some("search"), None) => {
+            resources::search_customers(ctx, query)
+        }
+        (&Method::GET, Resource::Customer, Some(id), Some("payment_methods")) => {
+            resources::customer_payment_methods(ctx, id, query)
+        }
         (&Method::GET, _, None, None) => resources::list(ctx, resource, query),
         (&Method::GET, _, Some(id), None) => Ok(webhook::public_object(
             ctx.get(resource, id, "id")?,
@@ -461,7 +477,19 @@ fn dispatch(
         (&Method::POST, Resource::PaymentMethod, Some(id), Some("detach")) => {
             payment_methods::detach(ctx, id)
         }
+        (&Method::POST, Resource::CheckoutSession, None, None) => {
+            checkout::create_session(ctx, body)
+        }
+        (&Method::POST, Resource::SetupIntent, None, None) => {
+            checkout::create_setup_intent(ctx, body)
+        }
+        (&Method::POST, Resource::SetupIntent, Some(id), Some("confirm")) => {
+            checkout::confirm_setup_intent(ctx, id, body)
+        }
         (&Method::POST, Resource::Subscription, None, None) => billing::subscribe(ctx, body),
+        (&Method::POST, Resource::Subscription, Some(id), None) => {
+            billing::update_subscription(ctx, id, body)
+        }
         (&Method::DELETE, Resource::Subscription, Some(id), None) => {
             billing::cancel_subscription(ctx, id)
         }
@@ -481,7 +509,7 @@ fn expandable(field: &str) -> Option<Resource> {
     match field {
         "latest_charge" | "charge" => Some(Resource::Charge),
         "customer" => Some(Resource::Customer),
-        "default_payment_method" => Some(Resource::PaymentMethod),
+        "default_payment_method" | "payment_method" => Some(Resource::PaymentMethod),
         "latest_invoice" => Some(Resource::Invoice),
         _ => None,
     }
@@ -504,7 +532,9 @@ fn expansions<'a>(query: &'a Value, body: &'a Value) -> Result<Vec<Vec<&'a str>>
                 .collect();
             if path.len() > 4
                 || path.iter().any(|field| field.is_empty())
-                || path.last().and_then(|field| expandable(field)).is_none()
+                || path.last().is_none_or(|field| {
+                    !matches!(*field, "refunds" | "line_items") && expandable(field).is_none()
+                })
             {
                 return Err(Error::invalid_value("expand"));
             }
@@ -522,8 +552,18 @@ fn expand(world: &World, object: &mut Value, path: &[&str]) -> Result<()> {
         for item in items {
             expand(world, item, path)?;
         }
-    } else if object["object"] == "list" && *field != "data" {
+    } else if matches!(object["object"].as_str(), Some("list" | "search_result"))
+        && *field != "data"
+    {
         expand(world, &mut object["data"], path)?;
+    } else if *field == "refunds" && tail.is_empty() {
+        if let Some(key) = match object["object"].as_str() {
+            Some("charge") => Some("charge"),
+            Some("payment_intent") => Some("payment_intent"),
+            _ => None,
+        } {
+            object["refunds"] = payments::expanded_refunds(world, key, &object["id"])?;
+        }
     } else if let Some(value) = object.get_mut(*field) {
         if let Some(resource) = expandable(field)
             && let Some(id) = value.as_str()

@@ -1,4 +1,4 @@
-use crate::{branches, checks, issues, model::*, pulls};
+use crate::{branches, checks, contents, issues, model::*, pulls};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -89,8 +89,24 @@ pub fn router(world: Arc<World>) -> Router {
             get(endpoint(None, branches::list)),
         )
         .route(
-            "/repos/{owner}/{repo}/branches/{branch}",
+            "/repos/{owner}/{repo}/branches/{*branch}",
             get(endpoint(None, branches::get_branch)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/refs",
+            post(endpoint(None, branches::create_ref)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/ref/{*ref}",
+            get(endpoint(None, branches::get_ref)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/git/refs/{*ref}",
+            axum::routing::delete(endpoint(None, branches::delete_ref)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/contents/{*path}",
+            get(endpoint(None, contents::get_file)).put(endpoint(None, contents::put_file)),
         )
         .route(
             "/repos/{owner}/{repo}/issues",
@@ -99,6 +115,25 @@ pub fn router(world: Arc<World>) -> Router {
         .route(
             "/repos/{owner}/{repo}/issues/{number}",
             get(endpoint(None, issues::get_issue)).patch(endpoint(None, issues::update)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/labels",
+            get(endpoint(None, issues::issue_labels))
+                .post(endpoint(None, issues::add_issue_labels))
+                .delete(endpoint(None, issues::clear_issue_labels)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/labels/{*name}",
+            axum::routing::delete(endpoint(None, issues::remove_issue_label)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/assignees",
+            post(endpoint(None, issues::add_assignees))
+                .delete(endpoint(None, issues::remove_assignees)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/issues/{number}/reactions",
+            get(endpoint(None, issues::list_reactions)).post(endpoint(None, issues::add_reaction)),
         )
         .route(
             "/repos/{owner}/{repo}/issues/{number}/comments",
@@ -133,6 +168,10 @@ pub fn router(world: Arc<World>) -> Router {
         .route(
             "/repos/{owner}/{repo}/pulls/{number}/reviews",
             get(endpoint(None, pulls::list_reviews)).post(endpoint(None, pulls::create_review)),
+        )
+        .route(
+            "/repos/{owner}/{repo}/pulls/{number}/reviews/{id}/comments",
+            get(endpoint(None, pulls::review_comments)),
         )
         .route(
             "/repos/{owner}/{repo}/check-runs",
@@ -252,8 +291,8 @@ fn endpoint(
                     .ok()
             });
             let write = !matches!(*req.method(), Method::GET | Method::HEAD);
-            let optional = req.method() == Method::PUT;
-            let body = if write && req.method() != Method::DELETE {
+            let optional = matches!(*req.method(), Method::PUT | Method::DELETE);
+            let body = if write {
                 let bytes = Bytes::from_request(req, &())
                     .await
                     .map_err(|e| ApiError::new(e.status(), "Could not read request body"))?;

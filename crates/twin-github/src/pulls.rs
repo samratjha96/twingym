@@ -1,4 +1,5 @@
 use crate::{
+    branches,
     http_api::{ApiError, Context, Result, created, ok},
     issues,
     model::*,
@@ -8,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use twingym_core::World;
 
 pub fn list(cx: &Context<'_>) -> Result<Response> {
@@ -24,14 +25,17 @@ pub fn list(cx: &Context<'_>) -> Result<Response> {
         .filter(|v| state == "all" || v["issue"]["state"] == state)
         .filter(|v| head.as_ref().is_none_or(|s| v["head"]["label"] == *s))
         .filter(|v| base.as_ref().is_none_or(|s| v["base"]["ref"] == *s))
-        .map(|v| projection(&repo, v, &comments))
-        .collect();
+        .map(|mut v| {
+            refresh_refs(cx.world, &repo, &mut v)?;
+            Ok(projection(&repo, v, &comments))
+        })
+        .collect::<Result<_>>()?;
     cx.page(values, None)
 }
 
 pub fn get_pull(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
-    let pull = get(cx.world, PULLS, &repo.item_key(cx.number("number")?))?;
+    let pull = current_pull(cx.world, &repo, &repo.item_key(cx.number("number")?))?;
     Ok(ok(projection(
         &repo,
         pull,
@@ -42,8 +46,8 @@ pub fn get_pull(cx: &Context<'_>) -> Result<Response> {
 pub fn files(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let number = cx.number("number")?;
-    let pull = get(cx.world, PULLS, &repo.item_key(number))?;
-    // The twin has refs rather than Git trees. Derive a stable diff from the
+    let pull = current_pull(cx.world, &repo, &repo.item_key(number))?;
+    // This endpoint exposes a synthetic diff. Derive it from the
     // stored head, independent of edits to the PR's title and description.
     let head = pull["head"]["sha"].as_str().unwrap();
     let filename = format!("changes/pr-{number}.md");
@@ -85,11 +89,14 @@ pub fn create_record(world: &World, repo: &Repo, fields: &Value) -> Result<Value
     let draft = boolean(fields, "draft")?.unwrap_or(false);
     let maintainer_can_modify = boolean(fields, "maintainer_can_modify")?.unwrap_or(true);
     let (owner, head_ref) = head.split_once(':').unwrap_or((LOGIN, head));
-    if owner.trim().is_empty() || head_ref.trim().is_empty() {
-        return Err(ApiError::invalid("head", "must name a head branch"));
+    if !owner.eq_ignore_ascii_case(LOGIN) || head_ref.trim().is_empty() {
+        return Err(ApiError::invalid(
+            "head",
+            "must name a branch in this repository",
+        ));
     }
-    let head = branch(repo, owner, head_ref);
-    let base = branch(repo, LOGIN, base);
+    let head = branch(world, repo, head_ref, "head")?;
+    let base = branch(world, repo, base, "base")?;
     if head["sha"] == base["sha"] {
         return Err(ApiError::invalid(
             "head",
@@ -127,29 +134,40 @@ pub fn create_record(world: &World, repo: &Repo, fields: &Value) -> Result<Value
     Ok(v)
 }
 
-fn branch(repo: &Repo, owner: &str, reference: &str) -> Value {
-    let sha = if owner.eq_ignore_ascii_case(LOGIN) {
-        ref_sha(repo, reference)
-    } else {
-        synthetic_sha(&["ref", &repo.key, &owner.to_ascii_lowercase(), reference])
-    };
-    json!({ "label": format!("{owner}:{reference}"), "ref": reference, "sha": sha, "user": user(owner),
-        "repo": if owner.eq_ignore_ascii_case(LOGIN) { Some(&repo.data) } else { None } })
+fn branch(world: &World, repo: &Repo, reference: &str, field: &str) -> Result<Value> {
+    let sha = branches::head(world, repo, reference)?
+        .ok_or_else(|| ApiError::invalid(field, "branch does not exist"))?;
+    Ok(
+        json!({ "label": format!("{LOGIN}:{reference}"), "ref": reference, "sha": sha,
+        "user": user(LOGIN), "repo": repo.data }),
+    )
 }
 
-pub fn ref_sha(repo: &Repo, reference: &str) -> String {
-    synthetic_sha(&["ref", &repo.key, LOGIN, reference])
+fn current_pull(world: &World, repo: &Repo, key: &str) -> Result<Value> {
+    let mut pull = get(world, PULLS, key)?;
+    refresh_refs(world, repo, &mut pull)?;
+    Ok(pull)
 }
 
-fn synthetic_sha(parts: &[&str]) -> String {
-    // Explicit length prefixes keep the byte encoding stable and the fields distinct.
-    let mut digest = Sha256::new();
-    for part in parts {
-        digest.update((part.len() as u64).to_be_bytes());
-        digest.update(part.as_bytes());
+fn refresh_refs(world: &World, repo: &Repo, pull: &mut Value) -> Result<()> {
+    if pull["issue"]["state"] == "open" {
+        let mut all_exist = true;
+        for side in ["head", "base"] {
+            let reference = pull[side]["ref"].as_str().unwrap();
+            if let Some(sha) = branches::head(world, repo, reference)? {
+                pull[side]["sha"] = json!(sha);
+            } else {
+                all_exist = false;
+            }
+        }
+        pull["statuses_url"] = json!(format!(
+            "{}/statuses/{}",
+            repo.url(),
+            pull["head"]["sha"].as_str().unwrap()
+        ));
+        pull["mergeable"] = json!(all_exist && pull["base"]["sha"] != pull["head"]["sha"]);
     }
-    // The synthetic identifier has the width of a Git SHA-1 object ID.
-    format!("{:x}", digest.finalize())[..40].to_owned()
+    Ok(())
 }
 
 fn projection(repo: &Repo, mut v: Value, comments: &[Value]) -> Value {
@@ -194,7 +212,7 @@ fn projection(repo: &Repo, mut v: Value, comments: &[Value]) -> Value {
 pub fn update(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let key = repo.item_key(cx.number("number")?);
-    let mut pull = get(cx.world, PULLS, &key)?;
+    let mut pull = current_pull(cx.world, &repo, &key)?;
     if cx.body.get("title").is_some() {
         pull["issue"]["title"] = json!(required(&cx.body, "title")?);
     }
@@ -209,7 +227,7 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
             ));
         }
         let base = required(&cx.body, "base")?;
-        pull["base"] = branch(&repo, LOGIN, base);
+        pull["base"] = branch(cx.world, &repo, base, "base")?;
         pull["mergeable"] = json!(pull["base"]["sha"] != pull["head"]["sha"]);
     }
     for field in ["draft", "maintainer_can_modify"] {
@@ -219,6 +237,7 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
     }
     let merged = pull["merged"] == true;
     issues::change_state(cx.world, &mut pull["issue"], &cx.body, merged)?;
+    refresh_refs(cx.world, &repo, &mut pull)?;
     let response = projection(&repo, pull.clone(), &repo.items(cx.world, COMMENTS)?);
     cx.world.put(PULLS, &key, &pull)?;
     Ok(ok(response))
@@ -227,7 +246,7 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
 pub fn merge(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let key = repo.item_key(cx.number("number")?);
-    let mut pull = get(cx.world, PULLS, &key)?;
+    let mut pull = current_pull(cx.world, &repo, &key)?;
     if pull["merged"] == true {
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
@@ -256,6 +275,30 @@ pub fn merge(cx: &Context<'_>) -> Result<Response> {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "Head branch was modified. Review and try the merge again.",
+        ));
+    }
+    if repo
+        .items(cx.world, CHECKS)?
+        .iter()
+        .any(|check| check["head_sha"] == pull["head"]["sha"] && check["conclusion"] == "failure")
+    {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "A check run on the head commit failed",
+        ));
+    }
+    let mut reviews = repo.items(cx.world, REVIEWS)?;
+    reviews.sort_by_key(|v| std::cmp::Reverse(v["id"].as_u64()));
+    let mut reviewers = HashSet::new();
+    if reviews
+        .iter()
+        .filter(|review| review["issue_key"] == key && review["state"] != "PENDING")
+        .filter(|review| reviewers.insert(review["user"]["id"].as_u64()))
+        .any(|review| review["state"] == "CHANGES_REQUESTED")
+    {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "A review requested changes",
         ));
     }
     let method = string(&cx.body, "merge_method")?.unwrap_or("merge");
@@ -304,7 +347,7 @@ pub fn list_reviews(cx: &Context<'_>) -> Result<Response> {
         repo.items(cx.world, REVIEWS)?
             .into_iter()
             .filter(|v| v["issue_key"] == key)
-            .map(public)
+            .map(review_response)
             .collect(),
         None,
     )
@@ -313,10 +356,10 @@ pub fn list_reviews(cx: &Context<'_>) -> Result<Response> {
 pub fn create_review(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let number = cx.number("number")?;
-    let review = public(add_review(cx.world, &repo, number, &cx.body)?);
+    let review = review_response(add_review(cx.world, &repo, number, &cx.body)?);
     let pull = projection(
         &repo,
-        get(cx.world, PULLS, &repo.item_key(number))?,
+        current_pull(cx.world, &repo, &repo.item_key(number))?,
         &repo.items(cx.world, COMMENTS)?,
     );
     let action = if review["state"] == "PENDING" {
@@ -334,8 +377,22 @@ pub fn create_review(cx: &Context<'_>) -> Result<Response> {
 
 pub fn add_review(world: &World, repo: &Repo, n: u64, fields: &Value) -> Result<Value> {
     let key = repo.item_key(n);
-    let pull = get(world, PULLS, &key)?;
+    let mut pull = current_pull(world, repo, &key)?;
     let body = string(fields, "body")?;
+    let comments = fields
+        .get("comments")
+        .map(|items| {
+            items
+                .as_array()
+                .ok_or_else(|| ApiError::invalid("comments", "must be an array"))
+        })
+        .transpose()?
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for comment in comments {
+        required(comment, "path")?;
+        required(comment, "body")?;
+    }
     let state = match string(fields, "event")? {
         Some("APPROVE") => "APPROVED",
         Some("COMMENT") => "COMMENTED",
@@ -348,7 +405,7 @@ pub fn add_review(world: &World, repo: &Repo, n: u64, fields: &Value) -> Result<
             ));
         }
     };
-    if matches!(state, "COMMENTED" | "CHANGES_REQUESTED") {
+    if comments.is_empty() && matches!(state, "COMMENTED" | "CHANGES_REQUESTED") {
         required(fields, "body")?;
     }
     let commit =
@@ -363,6 +420,44 @@ pub fn add_review(world: &World, repo: &Repo, n: u64, fields: &Value) -> Result<
     if state != "PENDING" {
         review["submitted_at"] = json!(timestamp(world));
     }
+    review["comments"] = json!(comments.iter().map(|comment| {
+        let comment_id = world.next_seq();
+        json!({"id": comment_id, "node_id": format!("PRRC_{comment_id}"),
+            "pull_request_review_id": id, "path": comment["path"], "body": comment["body"],
+            "position": comment["position"], "line": comment["line"], "side": comment["side"],
+            "start_line": comment["start_line"], "start_side": comment["start_side"],
+            "url": format!("{}/pulls/comments/{comment_id}", repo.url()),
+            "html_url": format!("{html}#discussion_r{comment_id}"), "pull_request_url": pull["url"],
+            "commit_id": commit, "original_commit_id": commit, "user": user(LOGIN),
+            "author_association": "OWNER", "created_at": timestamp(world), "updated_at": timestamp(world)})
+    }).collect::<Vec<_>>());
     world.put(REVIEWS, &id.to_string(), &review)?;
+    if !comments.is_empty() {
+        pull["review_comments"] =
+            json!(pull["review_comments"].as_u64().unwrap_or_default() + comments.len() as u64);
+        world.put(PULLS, &key, &pull)?;
+    }
     Ok(review)
+}
+
+fn review_response(mut review: Value) -> Value {
+    review.as_object_mut().unwrap().remove("comments");
+    public(review)
+}
+
+pub fn review_comments(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let key = repo.item_key(cx.number("number")?);
+    let mut review = issues::scoped(cx.world, &repo, REVIEWS, &cx.number("id")?.to_string())?;
+    if review["issue_key"] != key {
+        return Err(ApiError::not_found());
+    }
+    cx.page(
+        review["comments"]
+            .take()
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+        None,
+    )
 }

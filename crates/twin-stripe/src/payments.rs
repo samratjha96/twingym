@@ -1,10 +1,53 @@
 use crate::{
     Resource, billing, payment_methods,
-    resources::currency,
+    resources::{currency, list_object},
     wire::{Context, Error, Result, fields, flag, integer, metadata, required, text},
 };
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use twingym_core::World;
+
+pub(crate) fn expanded_refunds(world: &World, key: &str, id: &Value) -> Result {
+    let mut data: Vec<_> = world
+        .list(Resource::Refund.table())?
+        .into_iter()
+        .rev()
+        .filter(|refund| refund[key] == *id)
+        .take(11)
+        .collect();
+    let has_more = data.len() > 10;
+    data.truncate(10);
+    let id = id.as_str().unwrap();
+    Ok(list_object(
+        &format!("/v1/refunds?{key}={id}"),
+        data,
+        has_more,
+    ))
+}
+
+pub(crate) fn balance(world: &World) -> Result {
+    let mut net = BTreeMap::<_, i64>::new();
+    for (resource, field, sign) in [
+        (Resource::Charge, "amount_captured", 1),
+        (Resource::Refund, "amount", -1),
+    ] {
+        for obj in world.list(resource.table())? {
+            if obj["status"] == "succeeded"
+                && (resource != Resource::Charge || obj["captured"] == true)
+                && let (Some(currency), Some(amount)) =
+                    (obj["currency"].as_str(), obj[field].as_i64())
+            {
+                let balance = net.entry(currency.to_owned()).or_default();
+                *balance = balance.saturating_add(amount.saturating_mul(sign));
+            }
+        }
+    }
+    let available: Vec<_> = net
+        .into_iter()
+        .map(|(currency, amount)| json!({"amount":amount,"currency":currency,"source_types":{"card":amount}}))
+        .collect();
+    Ok(json!({"object":"balance","livemode":false,"available":available,"pending":[]}))
+}
 
 pub(crate) fn intent_object(world: &World, amount: i64, currency: &str) -> Value {
     let mut obj = Resource::PaymentIntent.object(world);

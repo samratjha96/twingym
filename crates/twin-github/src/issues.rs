@@ -31,11 +31,26 @@ pub fn list(cx: &Context<'_>) -> Result<Response> {
         .filter(|s| !s.is_empty())
         .collect();
     let assignee = cx.query("assignee");
+    let since = cx
+        .query("since")
+        .map(|value| {
+            chrono::DateTime::parse_from_rfc3339(&value)
+                .map_err(|_| ApiError::invalid("since", "must be an ISO 8601 timestamp"))
+        })
+        .transpose()?;
     let comments = repo.items(cx.world, COMMENTS)?;
     let values = records(cx.world, &repo)?
         .into_iter()
         .filter(|i| state == "all" || i["state"] == state)
         .filter(|i| labels.iter().all(|name| has_label(i, name)))
+        .filter(|issue| {
+            since.is_none_or(|since| {
+                issue["updated_at"]
+                    .as_str()
+                    .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                    .is_some_and(|stamp| stamp > since)
+            })
+        })
         .filter(|i| {
             assignee
                 .as_deref()
@@ -91,6 +106,7 @@ pub fn search(cx: &Context<'_>) -> Result<Response> {
     if quoted {
         return Err(ApiError::invalid("q", "unterminated quoted term"));
     }
+    let in_title = terms.contains(&"in:title");
     let mut matches = Vec::new();
     for data in cx.world.list(REPOS)? {
         let key = data["full_name"].as_str().unwrap().to_ascii_lowercase();
@@ -102,7 +118,11 @@ pub fn search(cx: &Context<'_>) -> Result<Response> {
         matches.extend(
             records(cx.world, &repo)?
                 .into_iter()
-                .filter(|issue| terms.iter().all(|term| matches_search(issue, term)))
+                .filter(|issue| {
+                    terms
+                        .iter()
+                        .all(|term| matches_search(issue, term, in_title))
+                })
                 .map(|issue| issue_response(&repo, issue, &comments)),
         );
     }
@@ -110,20 +130,24 @@ pub fn search(cx: &Context<'_>) -> Result<Response> {
     cx.search_page(matches)
 }
 
-fn matches_search(issue: &Value, term: &str) -> bool {
+fn matches_search(issue: &Value, term: &str, in_title: bool) -> bool {
     let is_pull = issue.get("pull_request").is_some();
     match term {
         "is:issue" => !is_pull,
         "is:pr" => is_pull,
         "is:open" => issue["state"] == "open",
         "is:closed" => issue["state"] == "closed",
+        "in:title" => true,
         _ if term.starts_with("label:") => has_label(issue, term[6..].trim_matches('"')),
         _ if term.starts_with("assignee:") => matches_assignee(issue, term[9..].trim_matches('"')),
-        _ => ["title", "body"].iter().any(|field| {
-            issue[field]
-                .as_str()
-                .is_some_and(|value| value.to_lowercase().contains(term.trim_matches('"')))
-        }),
+        _ => ["title", "body"]
+            .iter()
+            .take(if in_title { 1 } else { 2 })
+            .any(|field| {
+                issue[field]
+                    .as_str()
+                    .is_some_and(|value| value.to_lowercase().contains(term.trim_matches('"')))
+            }),
     }
 }
 
@@ -172,7 +196,7 @@ pub fn new_issue(world: &World, repo: &Repo, fields: &Value, pull: bool) -> Resu
         "labels": [], "locked": false, "milestone": null, "comments": 0,
         "url": url, "html_url": html_url, "repository_url": repo_url,
         "comments_url": format!("{url}/comments"), "events_url": format!("{url}/events"),
-        "labels_url": format!("{url}/labels{{/name}}"),
+        "labels_url": format!("{url}/labels{{/name}}"), "reactions": reaction_summary(&url, &[]),
         "created_at": stamp, "updated_at": stamp, "closed_at": null, "closed_by": null
     });
     if pull {
@@ -268,7 +292,7 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
     let repo = cx.repo()?;
     let number = cx.number("number")?;
     let key = repo.item_key(number);
-    let (mut pull, mut issue) = find(cx.world, &repo, number)?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
     let previous = issue.clone();
     apply_fields(cx.world, &repo, &mut issue, &cx.body)?;
     let merged = pull.as_ref().is_some_and(|p| p["merged"] == true);
@@ -281,12 +305,7 @@ pub fn update(cx: &Context<'_>) -> Result<Response> {
         "reopened"
     };
     let response = issue_response(&repo, issue.clone(), &repo.items(cx.world, COMMENTS)?);
-    if let Some(pull) = pull.as_mut() {
-        pull["issue"] = issue;
-        cx.world.put(PULLS, &key, pull)?;
-    } else {
-        cx.world.put(ISSUES, &key, &issue)?;
-    }
+    save_issue(cx.world, &key, pull, issue)?;
     let mut payload = json!({"action": action, "issue": response});
     if action == "edited" {
         let changes: serde_json::Map<_, _> = ["title", "body"]
@@ -429,6 +448,165 @@ pub fn add_label(world: &World, repo: &Repo, fields: &Value) -> Result<Value> {
         "color": color.to_ascii_lowercase(), "description": description, "default": false });
     world.put(LABELS, &key, &label)?;
     Ok(label)
+}
+
+fn save_issue(world: &World, key: &str, pull: Option<Value>, issue: Value) -> Result<()> {
+    if let Some(mut pull) = pull {
+        pull["issue"] = issue;
+        world.put(PULLS, key, &pull)?;
+    } else {
+        world.put(ISSUES, key, &issue)?;
+    }
+    Ok(())
+}
+
+pub fn issue_labels(cx: &Context<'_>) -> Result<Response> {
+    let (_, issue) = find(cx.world, &cx.repo()?, cx.number("number")?)?;
+    cx.page(issue["labels"].as_array().unwrap().clone(), None)
+}
+
+pub fn add_issue_labels(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
+    let additions =
+        strings(&cx.body, "labels")?.ok_or_else(|| ApiError::invalid("labels", "is required"))?;
+    let labels = issue["labels"].as_array_mut().unwrap();
+    for name in additions {
+        if let Some(value) = cx.world.get(LABELS, &label_key(&repo, name))? {
+            let value = public(value);
+            if !labels.contains(&value) {
+                labels.push(value);
+            }
+        }
+    }
+    let response = ok(issue["labels"].clone());
+    issue["updated_at"] = json!(timestamp(cx.world));
+    save_issue(cx.world, &repo.item_key(number), pull, issue)?;
+    Ok(response)
+}
+
+pub fn clear_issue_labels(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
+    issue["labels"] = json!([]);
+    issue["updated_at"] = json!(timestamp(cx.world));
+    save_issue(cx.world, &repo.item_key(number), pull, issue)?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+pub fn remove_issue_label(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
+    let name = cx.param("name")?.to_lowercase();
+    if !has_label(&issue, &name) {
+        return Err(ApiError::not_found());
+    }
+    issue["labels"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|label| label["name"].as_str().unwrap().to_lowercase() != name);
+    let response = ok(issue["labels"].clone());
+    issue["updated_at"] = json!(timestamp(cx.world));
+    save_issue(cx.world, &repo.item_key(number), pull, issue)?;
+    Ok(response)
+}
+
+pub fn add_assignees(cx: &Context<'_>) -> Result<Response> {
+    change_assignees(cx, true)
+}
+
+pub fn remove_assignees(cx: &Context<'_>) -> Result<Response> {
+    change_assignees(cx, false)
+}
+
+fn change_assignees(cx: &Context<'_>, add: bool) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
+    let names = strings(&cx.body, "assignees")?
+        .ok_or_else(|| ApiError::invalid("assignees", "is required"))?;
+    let users = issue["assignees"].as_array_mut().unwrap();
+    for name in names {
+        let same = |v: &Value| v["login"].as_str().unwrap().eq_ignore_ascii_case(name);
+        if add {
+            if !users.iter().any(same) {
+                users.push(user(name));
+            }
+        } else {
+            users.retain(|v| !same(v));
+        }
+    }
+    issue["assignee"] = users.first().cloned().unwrap_or(Value::Null);
+    issue["updated_at"] = json!(timestamp(cx.world));
+    let response = issue_response(&repo, issue.clone(), &repo.items(cx.world, COMMENTS)?);
+    save_issue(cx.world, &repo.item_key(number), pull, issue)?;
+    Ok(if add { created(response) } else { ok(response) })
+}
+
+const REACTION_TYPES: [&str; 8] = [
+    "+1", "-1", "laugh", "confused", "heart", "hooray", "rocket", "eyes",
+];
+
+pub fn list_reactions(cx: &Context<'_>) -> Result<Response> {
+    let (_, issue) = find(cx.world, &cx.repo()?, cx.number("number")?)?;
+    let content = cx.query("content");
+    if content
+        .as_deref()
+        .is_some_and(|c| !REACTION_TYPES.contains(&c))
+    {
+        return Err(ApiError::invalid("content", "unsupported reaction"));
+    }
+    let items = issue["reaction_entries"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    cx.page(
+        items
+            .iter()
+            .filter(|v| content.as_ref().is_none_or(|c| v["content"] == *c))
+            .cloned()
+            .collect(),
+        None,
+    )
+}
+
+pub fn add_reaction(cx: &Context<'_>) -> Result<Response> {
+    let repo = cx.repo()?;
+    let number = cx.number("number")?;
+    let (pull, mut issue) = find(cx.world, &repo, number)?;
+    let content = required(&cx.body, "content")?;
+    if !REACTION_TYPES.contains(&content) {
+        return Err(ApiError::invalid("content", "unsupported reaction"));
+    }
+    let mut reactions = issue["reaction_entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(existing) = reactions
+        .iter()
+        .find(|r| r["content"] == content && r["user"]["login"] == LOGIN)
+    {
+        return Ok(ok(existing.clone()));
+    }
+    let id = cx.world.next_seq();
+    let reaction = json!({"id": id, "node_id": format!("RE_{id}"), "user": user(LOGIN),
+        "content": content, "created_at": timestamp(cx.world)});
+    reactions.push(reaction.clone());
+    issue["reactions"] = reaction_summary(issue["url"].as_str().unwrap(), &reactions);
+    issue["reaction_entries"] = json!(reactions);
+    save_issue(cx.world, &repo.item_key(number), pull, issue)?;
+    Ok(created(reaction))
+}
+
+fn reaction_summary(issue_url: &str, entries: &[Value]) -> Value {
+    let mut counts = json!({"url": format!("{issue_url}/reactions"), "total_count": entries.len()});
+    for content in REACTION_TYPES {
+        counts[content] = json!(entries.iter().filter(|v| v["content"] == content).count());
+    }
+    counts
 }
 
 fn label_key(repo: &Repo, name: &str) -> String {

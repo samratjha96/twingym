@@ -46,7 +46,7 @@ pub(crate) fn incident_room(world: &World) -> Result<Value, CoreError> {
         let mut user = json!({
             "id": id, "team_id": TEAM_ID, "name": name, "real_name": real_name,
             "deleted": false, "is_bot": is_bot, "is_app_user": false,
-            "profile": {"real_name": real_name, "display_name": name}
+            "profile": {"real_name": real_name, "display_name": name, "email": format!("{name}@twingym.test")}
         });
         if is_bot {
             user["profile"]["bot_id"] = json!(BOT_ID);
@@ -57,6 +57,7 @@ pub(crate) fn incident_room(world: &World) -> Result<Value, CoreError> {
         let mut channel = channel_data(id, name, false, "U_MAYA", now.saturating_sub(3600));
         channel["topic"] =
             json!({"value": topic, "creator": "U_MAYA", "last_set": now.saturating_sub(3600)});
+        channel["members"] = json!(users.map(|(id, _, _)| id));
         channel["num_members"] = json!(users.len());
         world.put(CHANNELS, id, &channel)?;
     }

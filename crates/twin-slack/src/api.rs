@@ -1,5 +1,6 @@
 use crate::{
-    BOT_ID, BOT_USER, CHANNELS, CHAOS_OPERATIONS, SERVICE, TEAM_ID, USERS, channel_data, messages,
+    BOT_ID, BOT_USER, CHANNELS, CHAOS_OPERATIONS, SERVICE, TEAM_ID, USERS, VIEWS, channel_data,
+    conversations, files, messages,
 };
 use axum::{
     Form, Json, Router,
@@ -8,7 +9,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde_json::{Map, Value, json};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -47,6 +48,7 @@ struct Fault(&'static str);
 pub(crate) fn router(world: Arc<World>) -> Router {
     Router::new()
         .route("/api/{method}", get(endpoint).post(endpoint))
+        .route("/upload/{id}", post(files::receive))
         .layer(middleware::from_fn_with_state(world.clone(), protocol))
         .with_state(world)
 }
@@ -95,6 +97,8 @@ async fn endpoint(
         ));
     }
     let bearer = extract_bearer(req.headers());
+    let upload_origin =
+        (method == "files.getUploadURLExternal").then(|| files::upload_origin(&req));
     let params = Params::extract(req).await?;
     let token = bearer
         .or_else(|| {
@@ -116,7 +120,10 @@ async fn endpoint(
         return Ok(response);
     }
     let caller = resolve_caller(&world, &token)?;
-    let result = call(&world, &method, &params, &caller)?;
+    let result = match upload_origin {
+        Some(origin) => files::get_upload_url(&world, &params, &caller, &origin?)?,
+        None => call(&world, &method, &params, &caller)?,
+    };
     if verb == Method::POST {
         let operation = format!("POST /api/{method}");
         if CHAOS_OPERATIONS.contains(&operation.as_str())
@@ -233,6 +240,16 @@ impl Params {
             .ok_or(ApiError::Slack("invalid_arguments"))
     }
 
+    pub(crate) fn json(&self, name: &str, error: &'static str) -> Result<Value> {
+        match self.get(name) {
+            Some(Value::String(encoded)) => {
+                serde_json::from_str(encoded).map_err(|_| ApiError::Slack(error))
+            }
+            Some(value) => Ok(value.clone()),
+            None => Err(ApiError::Slack(error)),
+        }
+    }
+
     pub(crate) fn flag(&self, name: &str) -> bool {
         matches!(self.get(name), Some(Value::Bool(true))) || self.string(name) == Some("true")
     }
@@ -301,34 +318,45 @@ fn call(world: &World, method: &str, params: &Params, caller: &str) -> Result<Va
                 .ok_or(ApiError::Slack("user_not_found"))?;
             Ok(json!({"ok": true, "user": user}))
         }
-        "conversations.list" => {
-            let mut channels = world.list(CHANNELS)?;
-            let types = params.string("types").unwrap_or("public_channel");
-            channels.retain(|channel| {
-                let kind = if channel["is_private"] == true {
-                    "private_channel"
-                } else {
-                    "public_channel"
-                };
-                types.split(',').any(|ty| ty.trim() == kind)
-                    && (!params.flag("exclude_archived") || channel["is_archived"] != true)
-            });
-            let cursor = params.page(&mut channels, "id")?;
-            Ok(
-                json!({"ok": true, "channels": channels, "response_metadata": {"next_cursor": cursor}}),
-            )
+        "users.lookupByEmail" => {
+            let email = params.required("email")?;
+            let user = world
+                .list(USERS)?
+                .into_iter()
+                .find(|user| {
+                    user["deleted"] != true
+                        && user["profile"]["email"]
+                            .as_str()
+                            .is_some_and(|value| value.eq_ignore_ascii_case(email))
+                })
+                .ok_or(ApiError::Slack("users_not_found"))?;
+            Ok(json!({"ok": true, "user": user}))
         }
+        "conversations.list" => conversations::list(world, params, caller),
         "conversations.info" => {
             let channel = find_channel(world, params.required("channel")?)?;
             Ok(json!({"ok": true, "channel": channel}))
         }
-        "conversations.create" => create_channel(world, params),
+        "conversations.create" => create_channel(world, params, caller),
+        "conversations.invite" => conversations::invite(world, params),
+        "conversations.setTopic" => conversations::set_description(world, params, caller, "topic"),
+        "conversations.setPurpose" => {
+            conversations::set_description(world, params, caller, "purpose")
+        }
+        "conversations.open" => conversations::open(world, params, caller),
         "conversations.history" => messages::history(world, params, false),
         "conversations.replies" => messages::history(world, params, true),
         "chat.postMessage" => messages::post(world, params, caller),
+        "chat.postEphemeral" => messages::post_ephemeral(world, params),
         "chat.update" => messages::update(world, params, caller),
-        "reactions.add" => messages::add_reaction(world, params),
+        "chat.delete" => messages::delete(world, params, caller),
+        "chat.getPermalink" => messages::permalink(world, params),
+        "reactions.add" => messages::add_reaction(world, params, caller),
+        "reactions.remove" => messages::remove_reaction(world, params, caller),
         "reactions.get" => messages::get_reactions(world, params),
+        "files.completeUploadExternal" => files::complete(world, params, caller),
+        "files.info" => files::info(world, params),
+        "views.open" => open_view(world, params, caller),
         _ => Err(ApiError::Slack("unknown_method")),
     }
 }
@@ -345,7 +373,7 @@ pub(crate) fn find_channel(world: &World, value: &str) -> Result<Value> {
         .ok_or(ApiError::Slack("channel_not_found"))
 }
 
-fn create_channel(world: &World, params: &Params) -> Result<Value> {
+fn create_channel(world: &World, params: &Params, caller: &str) -> Result<Value> {
     let name = params.required("name")?;
     if name.len() > 80
         || !name
@@ -362,7 +390,25 @@ fn create_channel(world: &World, params: &Params) -> Result<Value> {
         return Err(ApiError::Slack("name_taken"));
     }
     let id = world.next_id("C");
-    let channel = channel_data(&id, name, params.flag("is_private"), BOT_USER, world.now());
+    let channel = channel_data(&id, name, params.flag("is_private"), caller, world.now());
     world.put(CHANNELS, &id, &channel)?;
     Ok(json!({"ok": true, "channel": channel}))
+}
+
+fn open_view(world: &World, params: &Params, caller: &str) -> Result<Value> {
+    let trigger = params.required("trigger_id")?;
+    let mut view = params.json("view", "invalid_view")?;
+    if view["type"] != "modal" {
+        return Err(ApiError::Slack("invalid_view"));
+    }
+    let id = world.next_id("V");
+    view["id"] = json!(id);
+    view["team_id"] = json!(TEAM_ID);
+    view["root_view_id"] = json!(id);
+    world.put(
+        VIEWS,
+        &id,
+        &json!({"id": id, "trigger_id": trigger, "user": caller, "view": view}),
+    )?;
+    Ok(json!({"ok": true, "view": view}))
 }

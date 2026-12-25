@@ -1,5 +1,9 @@
-use crate::http_api::{ApiError, Result};
+use crate::{
+    branches, contents,
+    http_api::{ApiError, Result},
+};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use twingym_core::World;
 
 pub const REPOS: &str = "github_repos";
@@ -9,6 +13,8 @@ pub const LABELS: &str = "github_labels";
 pub const PULLS: &str = "github_pulls";
 pub const REVIEWS: &str = "github_reviews";
 pub const CHECKS: &str = "github_check_runs";
+pub const REFS: &str = "github_refs";
+pub const COMMITS: &str = "github_commits";
 pub const API: &str = "https://api.github.com";
 const WEB: &str = "https://github.com";
 pub const LOGIN: &str = "octocat";
@@ -86,6 +92,9 @@ pub fn create_repo(world: &World, fields: &Value) -> Result<Value> {
     let private = boolean(fields, "private")?.unwrap_or(false);
     let description = string(fields, "description")?;
     let default_branch = string(fields, "default_branch")?.unwrap_or("main");
+    if !branches::valid_ref_path(&format!("heads/{default_branch}")) {
+        return Err(ApiError::invalid("default_branch", "invalid branch name"));
+    }
     let id = world.next_seq();
     let stamp = timestamp(world);
     let full_name = format!("{LOGIN}/{name}");
@@ -101,8 +110,20 @@ pub fn create_repo(world: &World, fields: &Value) -> Result<Value> {
         "open_issues_count": 0, "open_issues": 0,
         "created_at": stamp, "updated_at": stamp, "pushed_at": stamp
     });
-    world.put(REPOS, &key, &data)?;
-    Ok(data)
+    let repo = Repo { key, data };
+    contents::initialize(world, &repo, default_branch)?;
+    world.put(REPOS, &repo.key, &repo.data)?;
+    Ok(repo.data)
+}
+
+pub fn synthetic_sha(parts: &[&str]) -> String {
+    // Length prefixes distinguish adjacent fields; truncate to Git object ID width.
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    format!("{:x}", digest.finalize())[..40].to_owned()
 }
 
 pub fn user(login: &str) -> Value {
@@ -143,6 +164,7 @@ pub fn public(mut v: Value) -> Value {
     if let Some(obj) = v.as_object_mut() {
         obj.remove("repo_key");
         obj.remove("issue_key");
+        obj.remove("reaction_entries");
     }
     v
 }
