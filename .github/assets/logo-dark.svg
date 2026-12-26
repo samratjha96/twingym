@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 64" width="256" height="64" fill="none" role="img" aria-label="TwinGym">
+  <!-- Olympic barbell / twin bumper plates mark -->
+  <!-- Bar shaft & sleeves -->
+  <rect x="4" y="29" width="64" height="6" rx="2" fill="#94A3B8"/>
+  <rect x="34" y="29" width="4" height="6" fill="#F8FAFC"/>
+  <!-- Left twin plates -->
+  <rect x="9" y="18" width="7" height="28" rx="2.5" fill="#64748B"/>
+  <rect x="18" y="11" width="10" height="42" rx="3" fill="#F8FAFC"/>
+  <rect x="21.5" y="15" width="3" height="34" rx="1.5" fill="#FB923C"/>
+  <!-- Right twin plates -->
+  <rect x="44" y="11" width="10" height="42" rx="3" fill="#F8FAFC"/>
+  <rect x="47.5" y="15" width="3" height="34" rx="1.5" fill="#FB923C"/>
+  <rect x="56" y="18" width="7" height="28" rx="2.5" fill="#64748B"/>
+  <!-- Athletic wordmark -->
+  <text x="82" y="42" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="30" font-weight="800" letter-spacing="0.5">
+    <tspan fill="#F8FAFC">TWIN</tspan><tspan fill="#FB923C">GYM</tspan>
+  </text>
+</svg>

@@ -5,3 +5,5 @@
 *.pod
 *.log
 artifacts/
+.claude/
+.env

@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a behavioral mismatch or bug in a twin, proxy, or MCP server.
+labels: [bug]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug or parity gap compared to the real vendor API.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - twin-stripe
+        - twin-github
+        - twin-linear
+        - twin-slack
+        - twingym-proxy (exec)
+        - twingym-mcp
+        - twingym-core
+        - docker / cli
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: Minimal command, curl call, or .pod file steps to reproduce.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What the real vendor API or TwinGym control plane should return.
+    validations:
+      required: true
