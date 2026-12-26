@@ -2,17 +2,15 @@ use crate::{
     Resource,
     wire::{Context, Error, Result, fields, metadata, required, text},
 };
-use hmac::{Hmac, Mac};
 use reqwest::{Client, Url};
 use serde_json::{Value, json};
-use sha2::Sha256;
 use std::{
     net::IpAddr,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
-use twingym_core::World;
+use twingym_core::{World, sign_hmac_sha256};
 
 pub(crate) fn public_object(mut obj: Value, resource: Resource) -> Value {
     match resource {
@@ -184,19 +182,16 @@ fn delivery_timestamp() -> u64 {
 }
 
 fn signature(secret: &str, timestamp: u64, payload: &str) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
-    mac.update(format!("{timestamp}.{payload}").as_bytes());
-    format!(
-        "t={timestamp},v1={}",
-        hex::encode(mac.finalize().into_bytes())
-    )
+    let sig = sign_hmac_sha256(secret, &format!("{timestamp}.{payload}"));
+    format!("t={timestamp},v1={sig}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, routing::post};
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
     use std::sync::Mutex;
     use tokio::{sync::oneshot, time::timeout};
     use twingym_core::Twin;

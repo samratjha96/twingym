@@ -10,7 +10,7 @@ use axum::{
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-use twingym_core::{CoreError, World};
+use twingym_core::{CoreError, FaultTag, World, request_path};
 
 const DOCS: &str = "https://docs.github.com/rest";
 const API_VERSION: &str = "2022-11-28";
@@ -193,16 +193,9 @@ pub fn router(world: Arc<World>) -> Router {
         .with_state(world)
 }
 
-#[derive(Clone, Copy)]
-struct FaultTag(&'static str);
-
 async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_string();
-    let path = req
-        .extensions()
-        .get::<OriginalUri>()
-        .map(|uri| uri.0.path().to_string())
-        .unwrap_or_else(|| req.uri().path().to_string());
+    let path = request_path(&req);
     let request_id = world.next_id("gh_req");
     let latency = world.chaos_latency_ms("github");
     if latency != 0 {

@@ -1,10 +1,17 @@
+mod expand;
+mod form;
+
+pub(crate) use form::{fields, flag, integer, metadata, required, text};
+
 use crate::{Resource, billing, checkout, disputes, payment_methods, payments, resources, webhook};
 use axum::{
     Json, body, extract,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use serde_json::{Map, Value, json};
+use expand::{expand, parse_expansions};
+use form::{canonical, parse_body, parse_form};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use twingym_core::{CoreError, IdempotencyRecord, World};
@@ -54,6 +61,7 @@ fn chaos_operation(method: &Method, path: &str) -> Option<&'static str> {
         path == template
     })
 }
+
 pub(crate) type Result<T = Value> = std::result::Result<T, Error>;
 
 pub(crate) struct Error {
@@ -65,7 +73,7 @@ pub(crate) struct Error {
 }
 
 impl Error {
-    fn new(
+    pub(super) fn new(
         status: StatusCode,
         kind: &'static str,
         code: Option<&'static str>,
@@ -328,8 +336,6 @@ fn execute(
     fault: &mut Option<&'static str>,
 ) -> Result<(StatusCode, Value)> {
     let now = ctx.world.now();
-    // Core upserts outcomes but not their parameters. Clock-day namespaces let a genuinely
-    // expired key change parameters, and checking the prior day keeps the TTL rolling.
     let day = now.div_euclid(TTL);
     let current = format!("{credential}:{day}");
     let hash = ctx
@@ -371,7 +377,7 @@ fn execute(
             None,
         ));
     }
-    let expansions = expansions(query, body)?;
+    let expansions = parse_expansions(query, body)?;
     let result = dispatch(ctx, method, path, query, body);
     let (status, payload) = match result {
         Ok(mut payload) => {
@@ -505,77 +511,6 @@ fn dispatch(
     }
 }
 
-fn expandable(field: &str) -> Option<Resource> {
-    match field {
-        "latest_charge" | "charge" => Some(Resource::Charge),
-        "customer" => Some(Resource::Customer),
-        "default_payment_method" | "payment_method" => Some(Resource::PaymentMethod),
-        "latest_invoice" => Some(Resource::Invoice),
-        _ => None,
-    }
-}
-
-fn expansions<'a>(query: &'a Value, body: &'a Value) -> Result<Vec<Vec<&'a str>>> {
-    let mut result = Vec::new();
-    for params in [query, body] {
-        let Some(value) = params.get("expand") else {
-            continue;
-        };
-        for field in value
-            .as_array()
-            .ok_or_else(|| Error::invalid_value("expand"))?
-        {
-            let path: Vec<_> = field
-                .as_str()
-                .ok_or_else(|| Error::invalid_value("expand"))?
-                .split('.')
-                .collect();
-            if path.len() > 4
-                || path.iter().any(|field| field.is_empty())
-                || path.last().is_none_or(|field| {
-                    !matches!(*field, "refunds" | "line_items") && expandable(field).is_none()
-                })
-            {
-                return Err(Error::invalid_value("expand"));
-            }
-            result.push(path);
-        }
-    }
-    Ok(result)
-}
-
-fn expand(world: &World, object: &mut Value, path: &[&str]) -> Result<()> {
-    let Some((field, tail)) = path.split_first() else {
-        return Ok(());
-    };
-    if let Some(items) = object.as_array_mut() {
-        for item in items {
-            expand(world, item, path)?;
-        }
-    } else if matches!(object["object"].as_str(), Some("list" | "search_result"))
-        && *field != "data"
-    {
-        expand(world, &mut object["data"], path)?;
-    } else if *field == "refunds" && tail.is_empty() {
-        if let Some(key) = match object["object"].as_str() {
-            Some("charge") => Some("charge"),
-            Some("payment_intent") => Some("payment_intent"),
-            _ => None,
-        } {
-            object["refunds"] = payments::expanded_refunds(world, key, &object["id"])?;
-        }
-    } else if let Some(value) = object.get_mut(*field) {
-        if let Some(resource) = expandable(field)
-            && let Some(id) = value.as_str()
-            && let Some(expanded) = world.get(resource.table(), id)?
-        {
-            *value = webhook::public_object(expanded, resource);
-        }
-        expand(world, value, tail)?;
-    }
-    Ok(())
-}
-
 fn idempotency_key(headers: &HeaderMap) -> Result<Option<&str>> {
     headers
         .get("Idempotency-Key")
@@ -645,211 +580,4 @@ fn decode_basic(value: &str) -> Option<Vec<u8>> {
 
 fn digest(value: impl AsRef<[u8]>) -> String {
     hex::encode(Sha256::digest(value))
-}
-
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            Value::Object(map.iter().map(|(k, v)| (k.clone(), canonical(v))).collect())
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        Value::Bool(_) | Value::Number(_) => json!(value.to_string()),
-        _ => value.clone(),
-    }
-}
-
-fn parse_body(headers: &HeaderMap, bytes: &[u8]) -> Result {
-    if bytes.is_empty() {
-        return Ok(json!({}));
-    }
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(';').next())
-        .unwrap_or_default();
-    if content_type.eq_ignore_ascii_case("application/json") {
-        let value: Value =
-            serde_json::from_slice(bytes).map_err(|_| Error::invalid_value("body"))?;
-        if !value.is_object() {
-            return Err(Error::invalid_value("body"));
-        }
-        Ok(value)
-    } else if content_type.is_empty()
-        || content_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
-    {
-        parse_form(std::str::from_utf8(bytes).map_err(|_| Error::invalid_value("body"))?)
-    } else {
-        Err(Error::new(
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "invalid_request_error",
-            None,
-            "Use application/x-www-form-urlencoded or application/json.",
-            None,
-        ))
-    }
-}
-
-fn parse_form(form: &str) -> Result {
-    let mut url = reqwest::Url::parse("http://localhost/").unwrap();
-    url.set_query(Some(form));
-    let mut root = json!({});
-    for (key, value) in url.query_pairs() {
-        let (base, mut rest) = key.split_at(key.find('[').unwrap_or(key.len()));
-        if base.is_empty() || base.contains(']') {
-            return Err(Error::invalid_value(&key));
-        }
-        let mut path = Vec::new();
-        while !rest.is_empty() {
-            let Some((part, tail)) = rest.strip_prefix('[').and_then(|s| s.split_once(']')) else {
-                return Err(Error::invalid_value(&key));
-            };
-            if path.len() >= 8 || part.contains('[') {
-                return Err(Error::invalid_value(&key));
-            }
-            path.push(part);
-            rest = tail;
-        }
-        let target = root
-            .as_object_mut()
-            .unwrap()
-            .entry(base.to_owned())
-            .or_insert(Value::Null);
-        insert_form(target, &path, value.into_owned(), &key, base == "metadata")?;
-    }
-    Ok(root)
-}
-
-fn insert_form(
-    target: &mut Value,
-    path: &[&str],
-    value: String,
-    key: &str,
-    map_key: bool,
-) -> Result<()> {
-    let Some((part, tail)) = path.split_first() else {
-        if target.is_null() || target.is_string() {
-            *target = json!(value);
-            return Ok(());
-        }
-        return Err(Error::invalid_value(key));
-    };
-    if !map_key && (part.is_empty() || part.bytes().all(|b| b.is_ascii_digit())) {
-        if target.is_null() {
-            *target = json!([]);
-        }
-        let array = target
-            .as_array_mut()
-            .ok_or_else(|| Error::invalid_value(key))?;
-        let index = if part.is_empty() {
-            array.len()
-        } else {
-            part.parse().map_err(|_| Error::invalid_value(key))?
-        };
-        if index >= 100 {
-            return Err(Error::invalid_value(key));
-        }
-        if index >= array.len() {
-            array.resize(index + 1, Value::Null);
-        }
-        insert_form(&mut array[index], tail, value, key, false)
-    } else {
-        if target.is_null() {
-            *target = json!({});
-        }
-        let map = target
-            .as_object_mut()
-            .ok_or_else(|| Error::invalid_value(key))?;
-        insert_form(
-            map.entry((*part).to_owned()).or_insert(Value::Null),
-            tail,
-            value,
-            key,
-            false,
-        )
-    }
-}
-
-pub(crate) fn fields(object: &mut Value, fields: Value) {
-    object
-        .as_object_mut()
-        .unwrap()
-        .extend(fields.as_object().unwrap().clone());
-}
-
-pub(crate) fn text<'a>(params: &'a Value, key: &str) -> Result<Option<&'a str>> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_str()
-            .map(Some)
-            .ok_or_else(|| Error::invalid_value(key)),
-    }
-}
-
-pub(crate) fn required<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
-    text(params, key)?
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| Error::missing(key))
-}
-
-pub(crate) fn integer(params: &Value, key: &str) -> Result<Option<i64>> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
-            .as_i64()
-            .or_else(|| value.as_str()?.parse().ok())
-            .map(Some)
-            .ok_or_else(|| {
-                Error::invalid(
-                    "parameter_invalid_integer",
-                    key,
-                    format!("Invalid integer: {key}."),
-                )
-            }),
-    }
-}
-
-pub(crate) fn flag(params: &Value, key: &str) -> Result<Option<bool>> {
-    match params.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => match value.as_str() {
-            Some("true") => Ok(Some(true)),
-            Some("false") => Ok(Some(false)),
-            _ => value
-                .as_bool()
-                .map(Some)
-                .ok_or_else(|| Error::invalid_value(key)),
-        },
-    }
-}
-
-pub(crate) fn metadata(params: &Value, previous: &Value) -> Result {
-    let Some(input) = params.get("metadata") else {
-        return Ok(previous.clone());
-    };
-    if input.is_null() || input.as_str() == Some("") {
-        return Ok(json!({}));
-    }
-    let mut data = previous.as_object().cloned().unwrap_or_else(Map::new);
-    for (key, value) in input
-        .as_object()
-        .ok_or_else(|| Error::invalid_value("metadata"))?
-    {
-        if key.len() > 40 || key.contains(['[', ']']) {
-            return Err(Error::invalid_value("metadata"));
-        }
-        match canonical(value) {
-            Value::String(s) if s.is_empty() => {
-                data.remove(key);
-            }
-            Value::String(s) if s.len() <= 500 => {
-                data.insert(key.clone(), json!(s));
-            }
-            _ => return Err(Error::invalid_value("metadata")),
-        }
-    }
-    if data.len() > 50 {
-        return Err(Error::invalid_value("metadata"));
-    }
-    Ok(Value::Object(data))
 }

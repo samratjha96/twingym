@@ -5,15 +5,17 @@ use crate::{
 use axum::{
     Form, Json, Router,
     body::Bytes,
-    extract::{FromRequest, OriginalUri, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{self, Next},
+    extract::{FromRequest, Path, Query, Request, State},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware,
     response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
-use twingym_core::{CoreError, World};
+use std::{collections::HashMap, sync::Arc};
+use twingym_core::{
+    CoreError, FaultTag, ProtocolConfig, World, extract_bearer_token, run_protocol,
+};
 
 pub(crate) type Result<T> = std::result::Result<T, ApiError>;
 
@@ -42,46 +44,20 @@ fn error(status: StatusCode, code: &str) -> Response {
     (status, Json(json!({"ok": false, "error": code}))).into_response()
 }
 
-#[derive(Clone, Copy)]
-struct Fault(&'static str);
-
 pub(crate) fn router(world: Arc<World>) -> Router {
+    let cfg = ProtocolConfig {
+        service: SERVICE,
+        request_id_prefix: "slack_req",
+        request_id_header: Some(HeaderName::from_static("x-slack-req-id")),
+    };
     Router::new()
         .route("/api/{method}", get(endpoint).post(endpoint))
         .route("/upload/{id}", post(files::receive))
-        .layer(middleware::from_fn_with_state(world.clone(), protocol))
+        .layer(middleware::from_fn_with_state(
+            world.clone(),
+            move |State(w): State<Arc<World>>, req, next| run_protocol(w, cfg.clone(), req, next),
+        ))
         .with_state(world)
-}
-
-async fn protocol(State(world): State<Arc<World>>, req: Request, next: Next) -> Response {
-    let method = req.method().clone();
-    let path = req
-        .extensions()
-        .get::<OriginalUri>()
-        .map(|uri| &uri.0)
-        .unwrap_or_else(|| req.uri())
-        .path()
-        .to_owned();
-    let latency = world.chaos_latency_ms(SERVICE);
-    if latency != 0 {
-        tokio::time::sleep(Duration::from_millis(latency)).await;
-    }
-    let mut response = next.run(req).await;
-    let request_id = world.next_id("slack_req");
-    let _ = world.record_request(
-        SERVICE,
-        method.as_str(),
-        &path,
-        response.status().as_u16(),
-        &request_id,
-        false,
-        response.extensions().get::<Fault>().map(|fault| fault.0),
-    );
-    response.headers_mut().insert(
-        "x-slack-req-id",
-        HeaderValue::from_str(&request_id).unwrap(),
-    );
-    response
 }
 
 async fn endpoint(
@@ -96,7 +72,7 @@ async fn endpoint(
             "method_not_supported",
         ));
     }
-    let bearer = extract_bearer(req.headers());
+    let bearer = extract_bearer_token(req.headers());
     let upload_origin =
         (method == "files.getUploadURLExternal").then(|| files::upload_origin(&req));
     let params = Params::extract(req).await?;
@@ -116,7 +92,7 @@ async fn endpoint(
         response
             .headers_mut()
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
-        response.extensions_mut().insert(Fault("rate_limit"));
+        response.extensions_mut().insert(FaultTag("rate_limit"));
         return Ok(response);
     }
     let caller = resolve_caller(&world, &token)?;
@@ -130,26 +106,13 @@ async fn endpoint(
             && world.should_fail_after_commit(SERVICE, &operation)
         {
             let mut response = error(StatusCode::INTERNAL_SERVER_ERROR, "internal_error");
-            response.extensions_mut().insert(Fault("fail_after_commit"));
+            response
+                .extensions_mut()
+                .insert(FaultTag("fail_after_commit"));
             return Ok(response);
         }
     }
     Ok(Json(result).into_response())
-}
-
-fn extract_bearer(headers: &HeaderMap) -> Option<String> {
-    let mut parts = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .split_ascii_whitespace();
-    let scheme = parts.next()?;
-    let token = parts.next()?;
-    if scheme.eq_ignore_ascii_case("Bearer") && parts.next().is_none() && !token.is_empty() {
-        Some(token.to_owned())
-    } else {
-        None
-    }
 }
 
 fn resolve_caller(world: &World, token: &str) -> Result<String> {
