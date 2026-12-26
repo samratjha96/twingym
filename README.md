@@ -5,7 +5,7 @@
     <img src=".github/assets/logo-light.svg" alt="TwinGym logo">
   </picture>
 </p>
-<p align="center">The open-source LocalStack for SaaS and AI agent APIs.</p>
+<p align="center">A fully functional local SaaS stack. Run and test AI agents and apps offline without touching real services.</p>
 <p align="center">
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" /></a>
   <img alt="Rust" src="https://img.shields.io/badge/rust-edition%202024-orange?style=flat-square" />
